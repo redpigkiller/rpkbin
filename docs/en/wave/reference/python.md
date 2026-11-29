@@ -202,7 +202,7 @@ with RunArchive(path, *, create=False, run_id=None, source_path=None) as archive
 | `flow_page`, `flow_text`, `flow_report_names` | `flow_page(..., stage=None, producer=None, kind=None, report_name=None, conditions=None, limit=100)` | Query paginated parsed records, analyzer reports, and full text payloads. |
 | `flow_latest`, `flow_latest_text` | `flow_latest(job_id, attempt_id, *, stage, producer=None, report_name=None, mode="record", ...)` | Inspect latest record or merged per-field summary (`mode="fields"` in `flow_latest_text`). |
 | `automation_history` | `automation_history(job_id, attempt_id, *, producer=None, after=None, before=None, limit=100)` | Paginated automation trigger and action receipts. |
-| `chart_meta`, `chart_series`, `chart_window`, `chart_find` | Indexed waveform & chart queries | Query declared `ViewSpec` charts or auto-chart numeric projections (`axis="time"`, `mode="raw"`/`"buckets"`). |
+| `chart_meta`, `chart_series`, `chart_window`, `chart_find` | Indexed waveform & chart queries | Query declared `ViewSpec` charts (`axis="time"`, `mode="raw"`/`"overview"`); `chart_meta` returns `views=[]` when no views are declared and per-view diagnostics (`invalid`, `overflow`, `malformed`, `dropped`, `signal_limit`). |
 | `export_vcd` | `export_vcd(job_id, attempt_id, *, view_id, as_of_seq=None, series=None, axis="time")` | Export a waveform view as VCD formatted text (`str`). |
 | `replay`, `save_attempt`, `delete_unstarted_attempt`, `set_outcome`, `record_batch`, `bind_source`, `flush`, `close` | Lifecycle & write helpers | Open replay context (`replay(attempt_id)`), manage Preview rows, update outcome, flush WAL, and close (`clean=True`). |
 
@@ -217,7 +217,7 @@ with RunArchive(path, *, create=False, run_id=None, source_path=None) as archive
 | `ReanalysisSource` | `ReanalysisSource(archive, run_id, *, flow_path=None)` | Replays saved attempt lines from an existing archive against a trusted `.py` `flow_path` exposing `flow`. |
 | `SourceResult` | `SourceResult(snapshot, archive_path, complete, reason, capabilities, archive_error=None)` | Result returned by standalone `.run(...)` calls on source objects. |
 | `load_work_file` | `load_work_file(target, *, reload_modules=False) -> WaveWorkspace` | Import a trusted `.py` work file and retrieve its `workspace`/`manager` object. |
-| `run_headless` | `run_headless(manager, *, timeout=None, source_mode=False) -> int` | Run a `WaveWorkspace` in terminal mode until completion or timeout; returns exit code `0` or `1`. |
+| `run_headless` | `run_headless(manager, *, timeout=None, source_mode=False) -> int` | Run a `WaveWorkspace` in terminal mode until completion or timeout; returns exit code `0`, `1`, `2`, `3` (`source_mode=True` complete `FAIL`), or `130` (interrupt). |
 | `build_demo_workspace` | `build_demo_workspace() -> WaveWorkspace` | Construct the finite demonstration workspace used by `--demo`. |
 | `configure_columns` | `rpkbin.wave.columns.configure_columns(manager, columns)` | Attach custom table columns to the manager metadata shown in the web UI. |
 | `main` | `main(argv=None) -> int` | CLI entry point backing `rpk-wave`. |
@@ -251,7 +251,7 @@ Key `Job` and `JobManager` options relevant to interactive prompts, stopping, qu
 - **`Automation(name, *, reports=(), on_event=None, enabled=True, state_factory=dict)`**
   - Subscribes to analyzer `Binding` rules (`reports`) and/or `on_event` events (`FlowEvent`), dispatching `ctx.actions.send(...)`, `ctx.actions.stop()`, `ctx.actions.force_stop()`, `ctx.actions.interrupt()`, or `ctx.actions.signal(...)` with `ActionOutcome` receipts.
 - **`ViewSpec(id, kind, *, source, axis, series, title=None, options=None, report_name=None)`**
-  - `source` accepts a `Parser`/`Analyzer` definition object or a `{"stage": ..., "producer": ...}` mapping (`"report_name"` optional for analyzers); `series` takes a mapping with `"mode": "wide"` (`"items": [...]`) or `"mode": "long"` (`"id_field"`, `"value_field"`). Class constructors: `ViewSpec.waveform(...)`, `ViewSpec.xy_line(...)`, `ViewSpec.scatter(...)`, `ViewSpec.histogram(...)`, plus `.to_json()`.
+  - `source` accepts a `Parser`/`Analyzer` definition object or a `{"stage": ..., "producer": ...}` mapping (`"report_name"` optional for analyzers); `series` takes a mapping with `"mode": "wide"` (`"items": [...]`) or `"mode": "long"` (`"id_field"`, `"value_field"`, optional `"max_signals"` defaulting to `4096`, and dynamic metadata pointers `type_field`, `bits_field`, `frac_bits_field`, `signed_field`, `radix_field`, `unit_field`, `label_field`). Both modes default `"defaults"` to `[]`. Class constructors: `ViewSpec.waveform(...)`, `ViewSpec.xy_line(...)`, `ViewSpec.scatter(...)`, `ViewSpec.histogram(...)`, plus `.to_json()`.
 - **`FlowSession`**: runs a `Flow` in memory outside `WaveWorkspace` via `.start()`, `.feed(line)`, `.tick(elapsed)`, `.emit_event(name, data)`, `.wait_automation()`, `.finish()`, `.snapshot()`, and `.close()`.
 
 ---

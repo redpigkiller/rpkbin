@@ -142,8 +142,9 @@ def _source_rows(
     }
     for record in image.records():
         row = rows[record.file][record.line - 1]
-        # Repeated includes keep their first expansion as the default Set PC target.
-        if row["addr"] is None:
+        # Repeated includes keep their first expansion as the default Set PC target;
+        # a later instruction record on the same line promotes an earlier data-only row.
+        if row["addr"] is None or (not row["is_instr"] and record.is_instruction):
             row.update(
                 addr=record.addr,
                 addr_hex=f"0x{record.addr:0{pc_digits}x}",
@@ -209,6 +210,10 @@ class _Program:
         script: Path | None,
         *,
         preloaded: _Program | None = None,
+        include_paths: Iterable[str | Path] = (),
+        defines: dict[str, int] | None = None,
+        endian: str | None = None,
+        case_sensitive_names: bool = True,
     ) -> None:
         self.script = script
         if preloaded is None:
@@ -218,7 +223,15 @@ class _Program:
                 self.image = Assembly.load(self.mcu, str(path))
             else:
                 text = path.read_text(encoding="utf-8-sig")
-                self.image = assemble(self.mcu, text, filename=path.as_posix())
+                self.image = assemble(
+                    self.mcu,
+                    text,
+                    filename=path.as_posix(),
+                    include_paths=include_paths,
+                    defines=defines,
+                    endian=endian,
+                    case_sensitive_names=case_sensitive_names,
+                )
         else:
             self.mcu = preloaded.mcu
             self.is_bundle = preloaded.is_bundle
@@ -302,12 +315,39 @@ class DebugSession:
         *,
         call_mnemonics: Iterable[str] = (),
         return_mnemonics: Iterable[str] = (),
+        include_paths: Iterable[str | Path] = (),
+        defines: dict[str, int] | None = None,
+        endian: str | None = None,
+        case_sensitive_names: bool = True,
     ) -> None:
         if type(max_history) is not int or max_history < 0:
             raise ValueError("max_history must be a non-negative integer")
+        if isinstance(include_paths, (str, bytes, Path)):
+            raise UsageError("include_paths must be an iterable of paths")
+        include_paths_tuple = tuple(include_paths)
+        if defines is not None and not isinstance(defines, dict):
+            raise UsageError(f"defines={defines!r}: expected dict[str, int] or None")
+        defines_copy = dict(defines) if defines is not None else None
+        if type(case_sensitive_names) is not bool:
+            raise UsageError(
+                f"case_sensitive_names={case_sensitive_names!r}: expected bool"
+            )
         self.mcu_path = Path(mcu_path).expanduser().resolve()
         self.asm_path = Path(asm_path).expanduser().resolve()
         self.script_path = Path(script_path).expanduser().resolve() if script_path else None
+        if self.asm_path.name.lower().endswith(".isa.json") and (
+            include_paths_tuple
+            or (defines_copy is not None and bool(defines_copy))
+            or endian is not None
+            or not case_sensitive_names
+        ):
+            raise UsageError(
+                "include_paths, defines, endian, and case_sensitive_names require ASM input"
+            )
+        self._include_paths = include_paths_tuple
+        self._defines = defines_copy
+        self._endian = endian
+        self._case_sensitive_names = case_sensitive_names
         self.max_history = max_history
         self._mnemonics = {
             name.casefold(): kind
@@ -325,7 +365,15 @@ class DebugSession:
         self._hide_uninit = False
         self._filter_cache: tuple[str, int, list[int] | None, list[str]] | None = None
         self._snapshot_error: str | None = None
-        self._program = _Program(self.mcu_path, self.asm_path, self.script_path)
+        self._program = _Program(
+            self.mcu_path,
+            self.asm_path,
+            self.script_path,
+            include_paths=self._include_paths,
+            defines=self._defines,
+            endian=self._endian,
+            case_sensitive_names=self._case_sensitive_names,
+        )
         self._changed_regs: dict[str, int] = {}
         self._changed_fields: set[str] = set()
         self._changed_mem: set[tuple[str, int]] = set()
@@ -985,7 +1033,15 @@ class DebugSession:
 
     def reload(self) -> dict[str, Any]:
         try:
-            program = _Program(self.mcu_path, self.asm_path, self.script_path)
+            program = _Program(
+                self.mcu_path,
+                self.asm_path,
+                self.script_path,
+                include_paths=self._include_paths,
+                defines=self._defines,
+                endian=self._endian,
+                case_sensitive_names=self._case_sensitive_names,
+            )
             breakpoints = {}
             by_file: dict[str, dict[int, str | None]] = {}
             for (file, line), point in self._breakpoints.items():

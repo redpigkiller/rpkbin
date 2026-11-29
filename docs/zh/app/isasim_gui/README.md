@@ -32,13 +32,25 @@ python -m rpkbin.app.isasim_gui playground/isasim_demo/demo_mcu.py playground/is
 ## 語法
 
 ```bash
-rpk-isasim-gui [-h] [-V] [--script SCRIPT] [--host {127.0.0.1,localhost}] [-p PORT] [--open] [--no-browser] [--max-history MAX_HISTORY] [--call-mnemonics CALL_MNEMONICS] [--return-mnemonics RETURN_MNEMONICS] mcu program
+rpk-isasim-gui [-h] [-V] [--script SCRIPT] [--host {127.0.0.1,localhost}] [-p PORT] [--open] [--no-browser] [--max-history MAX_HISTORY] [--call-mnemonics CALL_MNEMONICS] [--return-mnemonics RETURN_MNEMONICS] [-I INCLUDE_DIR] [-D NAME[=VAL]] [--endian {little,big}] [--case-insensitive] mcu program
 ```
 
 ```python
 from rpkbin.app.isasim_gui import DebugSession, create_server, relocate_breakpoints
 
-session = DebugSession(mcu_path, asm_path, script_path=None, max_history=200, *, call_mnemonics=(), return_mnemonics=())
+session = DebugSession(
+    mcu_path,
+    asm_path,
+    script_path=None,
+    max_history=200,
+    *,
+    call_mnemonics=(),
+    return_mnemonics=(),
+    include_paths=(),
+    defines=None,
+    endian=None,
+    case_sensitive_names=True,
+)
 server = create_server(session, *, host="127.0.0.1", port=8000)
 relocated = relocate_breakpoints(old_lines, new_lines, breakpoints)
 ```
@@ -120,6 +132,12 @@ relocated = relocate_breakpoints(old_lines, new_lines, breakpoints)
 | `--max-history MAX_HISTORY` | `-` | `200` | `Step Back` 保留的歷史快照上限（設為 `0` 停用）。 |
 | `--call-mnemonics LIST` | `-` | `()` | MCU 未宣告 `kind="call"` 時用於辨識呼叫指令的助記詞清單。 |
 | `--return-mnemonics LIST` | `-` | `()` | MCU 未宣告 `kind="return"` 時用於辨識返回指令的助記詞清單。 |
+| `-I DIR`、`--include-dir DIR` | `-` | `[]` | 可重複指定的引入檔搜尋目錄（僅限 `.asm` 輸入）。 |
+| `-D NAME[=VAL]` | `-` | `[]` | 可重複指定的整數常數定義（省略值時設為 `1`；僅限 `.asm` 輸入）。 |
+| `--endian {little,big}` | `-` | `None` | 8 位元程式空間中多位元組 `.dw` 資料的位元組序（僅限 `.asm` 輸入）。 |
+| `--case-insensitive` | `-` | `False` | 對標籤、常數與具名運算元不區分大小寫（僅限 `.asm` 輸入）。 |
+
+**組譯旗標限制**：對 `.isa.json` bundle 傳入 `-I`、`-D`、`--endian` 或 `--case-insensitive` 會以結束碼 `2` 失敗（`DebugSession` 則會引發 `UsageError`）。
 
 **Mnemonic 分隔符號說明**：`--call-mnemonics` 與 `--return-mnemonics` 會以逗號或空白分隔字詞（`re.split(r"[,\s]+", value.strip())`），因此在命令列使用空白分隔時請加上引號（例如 `--call-mnemonics "CALL, JSR"` 或 `--call-mnemonics CALL,JSR`）。比對不分大小寫，且呼叫與返回清單不可重複。
 
@@ -145,10 +163,14 @@ session = DebugSession(
     *,
     call_mnemonics: Iterable[str] = (),
     return_mnemonics: Iterable[str] = (),
+    include_paths: Iterable[str | Path] = (),
+    defines: dict[str, int] | None = None,
+    endian: str | None = None,
+    case_sensitive_names: bool = True,
 )
 ```
 
-`repr(session)` 回傳 `DebugSession('<mcu_path>', '<asm_path>', max_history=<n>)`。
+`repr(session)` 回傳 `DebugSession('<mcu_path>', '<asm_path>', max_history=<n>)`。若對 `.isa.json` bundle 傳入非空的 `include_paths` 或 `defines`、非 `None` 的 `endian`，或 `case_sensitive_names=False`，將引發 `UsageError`。對 `.asm` 程式執行 `reload()` 時會保留上述組譯選項。
 
 #### 屬性
 

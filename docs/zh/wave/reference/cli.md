@@ -138,9 +138,11 @@ rpk-wave reanalyze 20261126_120000_work_ab12cd34.sqlite3 --flow fixed_flow.py --
 
 | 代碼 | 意義 |
 | --- | --- |
-| `0` | 所有工作均未失敗並完成，或網頁介面伺服器正常結束。 |
-| `1` | 無頭模式有工作失敗、遭強制中止或逾時、觸發 `--timeout`，或啟動驗證失敗。 |
-| `2` | 命令列語法錯誤或旗標互相衝突（由 `argparse` 產生）。 |
+| `0` | 所有工作均正常結束（`PASS` 或 `N/A`），或網頁介面伺服器正常結束。 |
+| `1` | 無頭模式執行工作檔／`--demo` 時有工作結果非 `PASS`/`N/A` 或觸發 `--timeout`；或無頭模式 `logs`/`reanalyze` 逾時或未完整結束（`status != "DONE"`、`INCOMPLETE`、`idle_timeout`、`file_changed`、`discontinuity` 或 `source_incomplete`）。 |
+| `2` | 命令列語法錯誤或旗標衝突（`argparse`）、啟動／工作檔／封存寫入失敗；或在 `logs`/`reanalyze` 中出現 `ERROR`、`error_count > 0` 或資料來源 I/O／解碼錯誤。 |
+| `3` | `rpk-wave logs --headless` 或 `rpk-wave reanalyze --headless` 在無錯誤且來源完整的情況下完成，且至少一項工作結果為 `FAIL`。 |
+| `130` | 遭到 `Ctrl+C`（`SIGINT`）或終止訊號（`SIGTERM` / `SIGHUP`）中斷。 |
 
 - 明確傳入的 CLI 旗標優先於 `RPK_WAVE_*` 環境變數，未設定時才套用 `ArchivePolicy` 預設值。
 - 進行臨時測試而不希望在封存目錄留下 `.sqlite3` 檔案時，可加上 `--no-save` 或 `--archive-mode ephemeral`。

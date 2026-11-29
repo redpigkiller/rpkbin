@@ -138,9 +138,11 @@ These seven options control where SQLite run databases are written, when they ar
 
 | Code | Meaning |
 | --- | --- |
-| `0` | All jobs finished without failure, or GUI server exited normally. |
-| `1` | Headless run had failed/killed/timed-out jobs, reached `--timeout`, or encountered a startup/validation error. |
-| `2` | Invalid command-line syntax or conflicting flags (handled by `argparse`). |
+| `0` | All jobs finished without failure (`PASS` or `N/A`), or GUI server exited normally. |
+| `1` | Headless work-file / `--demo` run had any job with a result outside `PASS`/`N/A` or reached `--timeout`; or headless `logs`/`reanalyze` timed out or ended incomplete (`status != "DONE"`, `INCOMPLETE`, `idle_timeout`, `file_changed`, `discontinuity`, or `source_incomplete`). |
+| `2` | Invalid command-line syntax or conflicting flags (`argparse`), startup/work-file/archive failure, or in `logs`/`reanalyze` any job with `ERROR`, `error_count > 0`, or source I/O/decode failure. |
+| `3` | `rpk-wave logs --headless` or `rpk-wave reanalyze --headless` completed cleanly without errors or incomplete sources, and at least one job finished with `FAIL`. |
+| `130` | Interrupted by `Ctrl+C` (`SIGINT`) or termination signal (`SIGTERM` / `SIGHUP`). |
 
 - Explicit CLI flags take precedence over `RPK_WAVE_*` environment variables, which in turn fall back to defaults in `ArchivePolicy`.
 - Use `--no-save` or `--archive-mode ephemeral` for quick experiments when you do not want `.sqlite3` databases left in your archive directory.

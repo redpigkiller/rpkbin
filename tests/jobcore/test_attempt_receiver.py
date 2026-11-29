@@ -42,8 +42,10 @@ def test_receiver_order_normal_exit_and_observer(monkeypatch):
         assert manager._drain(5)
         ordered = [event for event in seen if event != "tick"]
         assert ordered == ["StatusChanged", "Started", "ready", "done", "Finished", "seal"]
-        assert job.to_snapshot_dict(include_logs=True)["finalized"]
-        assert job.logs()[0] == "ready" and job.logs()[-1] == "done"
+        snap = job.to_snapshot_dict(include_logs=True)
+        assert snap["finalized"]
+        stdout_logs = [r["text"] for r in snap["log_records"] if r["source"] == "stdout"]
+        assert stdout_logs == ["ready", "done"]
     finally:
         manager.close()
 

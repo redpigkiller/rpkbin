@@ -184,7 +184,7 @@ def test_runtime_log_retention_shrink_enlarge_and_history_isolation(managers):
 
     first_attempt_id = job.attempt_id
     snap_done = job.to_snapshot_dict(include_logs=True)
-    stdout_texts = [r["text"] for r in snap_done["log_records"] if r.get("stream") != "wave"]
+    stdout_texts = [r["text"] for r in snap_done["log_records"] if r.get("source") != "wave"]
     assert stdout_texts[-3:] == ["LINE=6", "LINE=7", "LINE=8"]
     assert [r["line_no"] for r in snap_done["log_records"]] == list(
         range(snap_done["total_lines"] - 4, snap_done["total_lines"] + 1)

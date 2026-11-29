@@ -51,6 +51,22 @@ python -m pip install --upgrade "rpkbin[all]"
 
 Installing `rpkbin` provides five CLI commands (`rpk-wave`, `rpk-isasim`, `rpk-isasim-gui`, `rpk-mcucc`, `rpk-calc`), each also runnable as `python -m rpkbin.<module>` and supporting `-V` / `--version`.
 
+### Bundled AI Agent Skill
+
+`rpkbin` includes a standalone agent skill (`SKILL.md` and `references/`) for coding assistants. After installing `rpkbin`, locate or install it via:
+
+```bash
+# Print the bundled skill directory inside the installed package
+python -m rpkbin skill path
+
+# Install into an agent's global skills directory (antigravity, claude, codex, or cursor)
+python -m rpkbin skill install --agent antigravity
+python -m rpkbin skill install --agent claude
+
+# Or install into a custom directory (pass --force to overwrite an existing copy)
+python -m rpkbin skill install --dest path/to/skills/rpkbin
+```
+
 ## Quickstart: Getting Your First Verifiable Results
 
 ### 1. Wave: Run Your First Batch

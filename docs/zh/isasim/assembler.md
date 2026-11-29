@@ -19,6 +19,16 @@ image = assemble(
     case_sensitive_names=True,
 )
 image = Assembly.load(mcu, path)
+image = Assembly.from_external(
+    mcu,
+    cells=cells,
+    sources=sources,
+    main_key=main_key,
+    records=(),
+    symbols=None,
+    constants=None,
+    case_sensitive_names=True,
+)
 sim.load_assembly(image)
 rows = sim.source_context(where=None, *, context=2)
 ```
@@ -31,6 +41,7 @@ rpk-isasim assemble MCU.py SOURCE.asm [-o OUTPUT] [--listing LISTING] [-I DIR]..
 
 - `Operand(...)` 為指令編碼欄位指定有號數、相對位址（`"pc"` 或 `"next_pc"`）、具名列舉對照表或閉區間整數範圍。
 - `assemble(mcu, source, ...)` 執行前處理與兩階段配置／編碼，回傳 `Assembly` 物件。
+- `Assembly.from_external(mcu, *, cells=..., sources=..., main_key=..., ...)` 驗證外部編譯器或連結器產生的程式 cell、原始碼、`SourceRecord` 對應、符號與常數，並建立 `"isasim-external-1"` 格式的 `Assembly`。
 - `Assembly.load(mcu, path)` 會驗證保存的 SHA-256 雜湊、ISA 指紋與重建後的 cell 資料，通過後才回傳 `Assembly`。
 - `Simulator.load_assembly(image)` 以原子方式替換程式記憶體並建立來源行對照，供 `source_context()`、`source_line()` 與 `filename:line` / `:line` 斷點使用。
 - `rpk-isasim assemble` 在未指定 `-o` / `--output` 時，預設輸出至 `<source_parent>/<source_stem>.isa.json`。
@@ -158,9 +169,10 @@ halted 2
 | `Assembly.records()` | `tuple[SourceRecord, ...]` | 依 listing 順序傳回 `SourceRecord(addr, file, line, cells, is_instruction)`。 |
 | `Assembly.listing()` | `str` | 格式化的位址、cell 十六進位、`file:line` 與原始碼內容。 |
 | `Assembly.save(path)` | `None` | 寫出無 BOM 的 UTF-8 JSON（LF 換行）。 |
+| `Assembly.from_external(mcu, *, cells, sources, main_key, records=(), symbols=None, constants=None, case_sensitive_names=True)` | `Assembly` | 由外部工具鏈的 cell、原始碼與 `SourceRecord` 建立並驗證 `"isasim-external-1"` `Assembly`。 |
 | `Assembly.load(mcu, path)` | `Assembly` | 驗證格式、SHA-256 摘要、ISA 指紋與重建後內容的一致性。 |
 
-不含前處理指示詞且 `defines`、`endian` 與 `case_sensitive_names=True` 皆為預設值時，輸出格式為 `"isasim-assembly-1"`。只要包含前處理指示詞、非空 `defines`、明確的 `endian` 或 `case_sensitive_names=False`，輸出格式即為 `"isasim-assembly-2"`（額外保存 `"sources"`、`"main"`、`"sources_sha256"`、`"options"`、`"includes"` 與 `"constants"`）。`Assembly.load()` 會檢查內部一致性與 ISA 指紋相容性（`load_mcu()` 會將 MCU 描述檔位元組納入指紋計算，但描述檔自行匯入的輔助模組內容不計入其中）。
+不含前處理指示詞且 `defines`、`endian` 與 `case_sensitive_names=True` 皆為預設值時，輸出格式為 `"isasim-assembly-1"`。只要包含前處理指示詞、非空 `defines`、明確的 `endian` 或 `case_sensitive_names=False`，輸出格式即為 `"isasim-assembly-2"`（額外保存 `"sources"`、`"main"`、`"sources_sha256"`、`"options"`、`"includes"` 與 `"constants"`）。外部工具鏈可透過 `Assembly.from_external()` 產生 `"isasim-external-1"` bundle（保存 `"main"`、`"sources"`、`"sources_sha256"`、`"options": {"case_sensitive_names": ...}`、`"cells"`、`"symbols"`、`"constants"` 與 `"lines"`），建構時會驗證非空 `cells`/`sources`、`main_key in sources`、嚴格 `int`/`bool` 型別、不重疊且與 `cells` 及來源行數一致的 `SourceRecord`，以及在 `case_sensitive_names=False` 時檢查 `symbols` 與 `constants` 跨集合不重複。`Assembly.load()` 對三種格式都會檢查內部一致性與 ISA 指紋相容性（`load_mcu()` 會將 MCU 描述檔位元組納入指紋計算，但描述檔自行匯入的輔助模組內容不計入其中）。
 
 ### 範例 2：檢查 `SourceRecord` 與來源斷點
 

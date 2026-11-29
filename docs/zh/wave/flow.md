@@ -34,7 +34,7 @@ flow = Flow(
 | `scatter` | `ViewSpec.scatter(...)` | 抽樣成對數值分佈圖 |
 | `histogram` | `ViewSpec.histogram(...)` | 數值區間直方圖 |
 
-當 `Flow` 沒有宣告任何 `views` 時，Wave 會檢查每個 `Parser` 最近最多 **100** 筆數值與純量解析記錄，符合條件時自動產生圖表。明確宣告 `ViewSpec` 時，需傳入 `source`（`Parser`/`Analyzer` 物件或 `{"stage": ..., "producer": ...}` 字典）與 `series`（包含 `"mode": "wide"` 與 `"items": [...]`，或 `"mode": "long"` 與 `"id_field"`、`"value_field"` 的字典），資料會直接建入 SQLite 索引，即使記錄高達數百萬行也能透過 `RunArchive.chart_window` 快速分段載入。
+當 `Flow` 沒有宣告任何 `views` 時，`chart_meta` 會回傳空的檢視清單（`views=[]`）並附上診斷訊息，不再自動合成備援圖表。明確宣告 `ViewSpec` 時，需傳入 `source`（`Parser`/`Analyzer` 物件或 `{"stage": ..., "producer": ...}` 字典）與 `series`（包含 `"mode": "wide"` 與 `"items": [...]`，或 `"mode": "long"` 與 `"id_field"`、`"value_field"`，另可選 `"max_signals"` 預設 `4096` 及動態欄位指標 `type_field`、`bits_field`、`frac_bits_field`、`signed_field`、`radix_field`、`unit_field`、`label_field`）。`"wide"` 與 `"long"` 模式的 `"defaults"` 皆預設為 `[]`，資料會直接建入 SQLite 索引，即使記錄高達數百萬行也能透過 `RunArchive.chart_window` 快速分段載入。
 
 ## 互動提示與訊號派送
 

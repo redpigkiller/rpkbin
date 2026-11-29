@@ -14,6 +14,8 @@ Retargetable instruction-set simulator (`MCU`, `Simulator`) with a two-pass asse
   - `.describe() -> MCUDescription`, properties `.aliases`, `.mem_aliases`.
 - `load_mcu(path: str | os.PathLike[str]) -> MCU` — Loads an `MCU` from a `.py` file.
 - `assemble(mcu, source, *, filename='<string>', include_paths=(), defines=None, endian=None, case_sensitive_names=True) -> Assembly`
+- `Assembly.from_external(mcu, *, cells, sources, main_key, records=(), symbols=None, constants=None, case_sensitive_names=True) -> Assembly` — Constructs a validated `"isasim-external-1"` bundle from external toolchain outputs.
+- `Assembly.load(mcu, path) -> Assembly` — Loads and verifies `"isasim-assembly-1"`, `"isasim-assembly-2"`, or `"isasim-external-1"` `.isa.json` bundles.
 - `Simulator(mcu, *, trace_reads=False, history=1000)` — Supports `with Simulator(mcu) as sim:` (auto-closes trace on exit):
   - Loading: `load_assembly(image)`, `load_cells(space, cells)`, `load_hex(...)`, `load_bin(..., base=...)`, `load_symbols(...)`
   - Execution: `step(n=1) -> RunResult`, `run(*, max_steps, max_cycles=None, stuck_window=1000, raise_exceptions=False, stuck_ignore=()) -> RunResult`, `reset()`, `snapshot() -> Snapshot`, `restore(snap)`

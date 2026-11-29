@@ -2,10 +2,25 @@ name: Cross-platform regression
 
 on:
   push:
-    paths: ['rpkbin/**', 'tests/**', 'docs/**', 'tools/ci/**', 'scripts/**', 'sync_to_public.py', '.github/**', 'pyproject.toml', 'README.md', 'README_zh.md', 'LICENSE']
+    paths: ['rpkbin/**', 'tests/**', 'docs/**', 'skills/**', 'tools/ci/**', 'scripts/**', 'sync_to_public.py', '.github/**', 'pyproject.toml', 'README.md', 'README_zh.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md']
   pull_request:
-    paths: ['rpkbin/**', 'tests/**', 'docs/**', 'tools/ci/**', 'scripts/**', 'sync_to_public.py', '.github/**', 'pyproject.toml', 'README.md', 'README_zh.md', 'LICENSE']
+    paths: ['rpkbin/**', 'tests/**', 'docs/**', 'skills/**', 'tools/ci/**', 'scripts/**', 'sync_to_public.py', '.github/**', 'pyproject.toml', 'README.md', 'README_zh.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md']
   workflow_dispatch:
+    inputs:
+      scope:
+        description: Which test groups to run
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - core
+          - wave
+          - isasim
+          - mcucc
+          - calc
+          - package
+          - auto
 
 permissions:
   contents: read
@@ -19,20 +34,58 @@ env:
   QT_QPA_PLATFORM: offscreen
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      core: ${{ steps.select.outputs.core }}
+      wave: ${{ steps.select.outputs.wave }}
+      isasim: ${{ steps.select.outputs.isasim }}
+      mcucc: ${{ steps.select.outputs.mcucc }}
+      calc: ${{ steps.select.outputs.calc }}
+      package: ${{ steps.select.outputs.package }}
+      selected: ${{ steps.select.outputs.selected }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      - name: Select affected regression groups
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_SCOPE: ${{ inputs.scope || 'all' }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            python tools/ci/select_tests.py --scope "$DISPATCH_SCOPE" --github-output "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            python tools/ci/select_tests.py --base "$PR_BASE" --head "$PR_HEAD" --github-output "$GITHUB_OUTPUT"
+          else
+            python tools/ci/select_tests.py --base "$PUSH_BEFORE" --head "$PUSH_SHA" --github-output "$GITHUB_OUTPUT"
+          fi
+
   core:
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python: ['3.11', '3.13']
+        python: ['3.11', '3.14']
         include:
           # Test both the standard-library fallback and optional brotli support.
           - python: '3.11'
             package: .
-          - python: '3.13'
+          - python: '3.14'
             package: .[table]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -40,14 +93,10 @@ jobs:
           python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: pyproject.toml
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          package-manager-cache: false
       - name: Install core and test dependencies
         run: python -m pip install -e "${{ matrix.package }}" pytest
-      - name: Test Wave, JobCore, Flow, MapBV and TablePack
-        run: python -m pytest tests/jobcore tests/flow tests/wave tests/mapbv tests/tablepack -q -ra --basetemp="${{ runner.temp }}/core-tests" --junitxml="${{ runner.temp }}/core-results.xml"
+      - name: Test JobCore, Flow, MapBV, TablePack, and CI selector
+        run: python -m pytest tests/jobcore tests/flow tests/mapbv tests/tablepack tests/ci -q -ra --basetemp="${{ runner.temp }}/core-tests" --junitxml="${{ runner.temp }}/core-results.xml"
       - name: Test internal public-sync safeguards when available
         if: hashFiles('scripts/test_sync_to_public.py') != ''
         run: python -m unittest discover -s scripts -p test_sync_to_public.py
@@ -59,12 +108,47 @@ jobs:
           path: ${{ runner.temp }}/core-results.xml
           retention-days: 7
 
-  isasim:
+  wave:
+    needs: changes
+    if: needs.changes.outputs.wave == 'true'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python: ['3.11', '3.12', '3.13']
+        python: ['3.11', '3.14']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install package and parallel test dependencies
+        run: python -m pip install -e . pytest pytest-xdist
+      - name: Test Wave backend, sources, archive, and JS frontend
+        run: python -m pytest tests/wave -n 2 --dist worksteal -q -ra --basetemp="${{ runner.temp }}/wave-tests" --junitxml="${{ runner.temp }}/wave-results.xml"
+      - name: Save wave test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: wave-${{ matrix.os }}-py${{ matrix.python }}
+          path: ${{ runner.temp }}/wave-results.xml
+          retention-days: 7
+
+  isasim:
+    needs: changes
+    if: needs.changes.outputs.isasim == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.14']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -87,13 +171,15 @@ jobs:
           retention-days: 7
 
   mcucc:
+    needs: changes
+    if: needs.changes.outputs.mcucc == 'true'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python: ['3.11', '3.12', '3.13']
+        python: ['3.11', '3.14']
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -101,12 +187,12 @@ jobs:
           python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: pyproject.toml
-      - name: Install package and test dependencies
-        run: python -m pip install -e . pytest
+      - name: Install package and parallel test dependencies
+        run: python -m pip install -e . pytest pytest-xdist
       - name: Test compiler, CLI, and executable documentation
         env:
           PYTHONUTF8: ''
-        run: python -m pytest tests/mcucc -q -ra --basetemp="${{ runner.temp }}/mcucc-tests" --junitxml="${{ runner.temp }}/mcucc-results.xml"
+        run: python -m pytest tests/mcucc -n auto --dist worksteal -q -ra --basetemp="${{ runner.temp }}/mcucc-tests" --junitxml="${{ runner.temp }}/mcucc-results.xml"
       - name: Save compiler test results
         if: always()
         uses: actions/upload-artifact@v7
@@ -116,13 +202,15 @@ jobs:
           retention-days: 7
 
   calc:
+    needs: changes
+    if: needs.changes.outputs.calc == 'true'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python: ['3.11', '3.13']
+        python: ['3.11', '3.14']
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -148,6 +236,8 @@ jobs:
           retention-days: 7
 
   package:
+    needs: changes
+    if: needs.changes.outputs.package == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -158,7 +248,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: '3.13'
+          python-version: '3.14'
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install Qt runtime libraries on Linux
@@ -172,3 +262,41 @@ jobs:
         run: python -m build
       - name: Check base and all-extras wheel installs outside the source tree
         run: python tools/ci/check_wheel.py dist
+
+  ci-summary:
+    needs: [changes, core, wave, isasim, mcucc, calc, package]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SELECTED: ${{ needs.changes.outputs.selected }}
+      R_CHANGES: ${{ needs.changes.result }}
+      R_CORE: ${{ needs.core.result }}
+      R_WAVE: ${{ needs.wave.result }}
+      R_ISASIM: ${{ needs.isasim.result }}
+      R_MCUCC: ${{ needs.mcucc.result }}
+      R_CALC: ${{ needs.calc.result }}
+      R_PACKAGE: ${{ needs.package.result }}
+    steps:
+      - name: Summarize selective CI outcome
+        run: |
+          {
+            echo "### Cross-platform regression summary"
+            echo ""
+            echo "Selected groups: \`${SELECTED:-none}\`"
+            echo ""
+            echo "| Job | Result |"
+            echo "|---|---|"
+            echo "| changes | $R_CHANGES |"
+            echo "| core | $R_CORE |"
+            echo "| wave | $R_WAVE |"
+            echo "| isasim | $R_ISASIM |"
+            echo "| mcucc | $R_MCUCC |"
+            echo "| calc | $R_CALC |"
+            echo "| package | $R_PACKAGE |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for r in "$R_CHANGES" "$R_CORE" "$R_WAVE" "$R_ISASIM" "$R_MCUCC" "$R_CALC" "$R_PACKAGE"; do
+            if [ "$r" = "failure" ] || [ "$r" = "cancelled" ]; then
+              exit 1
+            fi
+          done

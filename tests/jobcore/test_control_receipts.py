@@ -296,8 +296,11 @@ def test_send_finishing_while_write_is_in_flight_does_not_mutate_finished_attemp
                 raise BrokenPipeError("Process exited before all input was written")
 
     attempt.process = FinishingProcess()
-    receipt = job.send("late-input")
-    attempt.process = None
+    try:
+        receipt = job.send("late-input")
+    finally:
+        attempt.process = None
+        attempt.reserved = False
     if outcome == "broken_pipe":
         assert receipt == ControlReceipt("rejected", "Process has already exited")
     else:
@@ -306,6 +309,7 @@ def test_send_finishing_while_write_is_in_flight_does_not_mutate_finished_attemp
     assert job.result.verdict is not ProcessVerdict.ERROR
     assert not job.result.errors
     assert "Input sent: late-input" not in job.logs()
+    attempt.finalized = True
 
 
 def test_invalid_or_unsupported_signal_is_rejected_without_error_verdict(managers):

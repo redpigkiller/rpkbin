@@ -276,15 +276,15 @@ spec = ViewSpec.histogram(id, *, source, axis, series, title=None, options=None,
 
 - `axis`: `{"field": str | None, "label": str, "unit": str, "fallback": ["elapsed", "seq"], "origin": int | float}`. `origin` requires `field` (supports ints up to `2**256 - 1` or finite floats `|v| <= 1e150`). `scatter` requires `axis["field"]` not `None`.
 - `series`:
-  - `"mode": "wide"`: `{"mode": "wide", "items": [{"id", "field", ...}], "defaults": [...]}` (1 to 16 items; `defaults` subset of item IDs, defaulting to first 4).
-  - `"mode": "long"`: `{"mode": "long", "id_field", "value_field", "path_field", "value_type", "bits", "frac_bits", "signed", "radix", "overrides": [...], "defaults": [...]}` (up to 128 overrides, 16 defaults).
-  - Types: `"bit"`, `"bus"`, `"signed_bus"`, `"fxp"` (requires `frac_bits` in `0..256`), `"state"`, `"number"`. Buses require `bits` in `1..256` and `radix` in `"hex" | "bin" | "unsigned" | "signed" | "fxp"`. Scientific charts (`xy_line`, `scatter`, `histogram`) allow `"number"` only.
+  - `"mode": "wide"`: `{"mode": "wide", "items": [{"id", "field", ...}], "defaults": [...]}` (1 to 16 items; `defaults` subset of item IDs, defaulting to `[]`).
+  - `"mode": "long"`: `{"mode": "long", "id_field", "value_field", "path_field", "value_type", "bits", "frac_bits", "signed", "radix", "type_field", "bits_field", "frac_bits_field", "signed_field", "radix_field", "unit_field", "label_field", "max_signals", "overrides": [...], "defaults": [...]}` (up to 128 overrides, 16 defaults defaulting to `[]`; `max_signals` in `1..1_000_000`, default `4096`). Optional `*_field` pointers resolve per-signal metadata from the first observation (overrides still take precedence); later conflicting metadata marks samples invalid while keeping the locked signal definition.
+  - Types: `"bit"`, `"bus"`, `"signed_bus"`, `"fxp"` (requires `frac_bits` in `0..256`), `"state"`, `"number"`. Buses require `bits` in `1..256` and `radix` in `"hex" | "bin" | "unsigned" | "signed" | "fxp"`. `"state"` accepts strings as well as `int` or finite `float` values converted deterministically via `str(value)` (`bool`, `NaN`, and `Inf` are rejected). Scientific charts (`xy_line`, `scatter`, `histogram`) allow `"number"` only and reject `type_field`, `bits_field`, `frac_bits_field`, `signed_field`, and `radix_field` (while allowing `label_field`, `unit_field`, and `max_signals`).
 - `options`:
   - `waveform`: `{"radix": "hex" | "bin" | "unsigned" | "signed" | "fxp"}`
   - `xy_line`: `{"thresholds": [{"series_id", "side": "min"|"max", "value", "label"}]}` (max 32, unique `(series_id, side)`)
   - `scatter`: `{"equal_aspect": bool}` (default `False`)
   - `histogram`: `{"bins": int | list[number]}` (default `32`; int `1..128` or `2..129` strictly increasing edges)
-- Flow & text bounds: max 8 views per `Flow`, max 32 projected samples per publication, canonical JSON payload `<= 32,688` bytes (`32 * 1024 - 80`), general view text `<= 128` UTF-8 bytes, series/override/default `id` and `label` `<= 512` UTF-8 bytes, no ASCII control chars (`< 32`) or `<`/`>`, numeric values finite (`|int| <= 2**53 - 1`, `|float| <= 1e150`).
+- Flow & text bounds: max 8 views per `Flow`, max 32 projected samples per publication, canonical JSON payload `<= 32,688` bytes (`32 * 1024 - 80`), general view text `<= 128` UTF-8 bytes, series/override/default `id` and `label` `<= 512` UTF-8 bytes, no ASCII control chars (`< 32`; `<` and `>` are permitted), numeric values finite (`|int| <= 2**53 - 1`, `|float| <= 1e150`).
 
 ## Examples
 

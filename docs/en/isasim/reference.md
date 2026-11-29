@@ -120,6 +120,7 @@ image = assemble(
     case_sensitive_names=True,
 )
 image = Assembly(mcu, source, *, filename="<string>", include_paths=(), defines=None, endian=None, case_sensitive_names=True)
+image = Assembly.from_external(mcu, *, cells, sources, main_key, records=(), symbols=None, constants=None, case_sensitive_names=True)
 image = Assembly.load(mcu, path)
 ```
 
@@ -139,7 +140,8 @@ image = Assembly.load(mcu, path)
 | `records()` | `tuple[SourceRecord, ...]` | Emitted `SourceRecord(addr, file, line, cells, is_instruction)` items in listing order. |
 | `listing()` | `str` | Formatted address, cell hex, `file:line`, and source text. |
 | `save(path)` | `None` | Write UTF-8 `.isa.json` bundle (LF newlines). |
-| `Assembly.load(mcu, path)` | `Assembly` | Validate hashes, ISA fingerprint, and rebuilt cells from a bundle. |
+| `Assembly.from_external(mcu, *, cells, sources, main_key, records=(), symbols=None, constants=None, case_sensitive_names=True)` | `Assembly` | Validate external cells, sources, `SourceRecord` entries, symbols, and constants into an `"isasim-external-1"` bundle. |
+| `Assembly.load(mcu, path)` | `Assembly` | Validate hashes, ISA fingerprint, and rebuilt cells from a bundle (`isasim-assembly-1`, `isasim-assembly-2`, or `isasim-external-1`). |
 | `repr(image)` | `str` | `Assembly('<filename>', cells=<n>, symbols=<n>)`. |
 
 ## `Simulator`

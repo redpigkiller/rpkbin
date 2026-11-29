@@ -34,7 +34,7 @@ Declare one or more `ViewSpec` objects in `Flow(..., views=(...))` to plot metri
 | `scatter` | `ViewSpec.scatter(...)` | Sampled paired metric distributions |
 | `histogram` | `ViewSpec.histogram(...)` | Value bucket distributions |
 
-When a `Flow` defines no explicit `views`, Wave checks the latest parser output (scanning up to the **100** most recent records per parser) and builds an automatic numeric/scalar fallback chart when suitable fields exist. Explicit `ViewSpec` declarations require `source` (either the `Parser`/`Analyzer` instance or a `{"stage": ..., "producer": ...}` mapping) and `series` (a mapping with `"mode": "wide"` and `"items": [...]`, or `"mode": "long"` with `"id_field"` and `"value_field"`), and are stored permanently in the SQLite archive index for fast windowed queries (`RunArchive.chart_window`) even on multi-million-line logs.
+When a `Flow` defines no explicit `views`, `chart_meta` returns an empty view list (`views=[]`) with a diagnostic note—no automatic fallback chart is synthesized. Explicit `ViewSpec` declarations require `source` (either the `Parser`/`Analyzer` instance or a `{"stage": ..., "producer": ...}` mapping) and `series` (a mapping with `"mode": "wide"` and `"items": [...]`, or `"mode": "long"` with `"id_field"` and `"value_field"`, plus optional `"max_signals"` defaulting to `4096` and per-signal metadata pointers `type_field`, `bits_field`, `frac_bits_field`, `signed_field`, `radix_field`, `unit_field`, `label_field`). Both `"wide"` and `"long"` default `"defaults"` to `[]`, and declared views are stored permanently in the SQLite archive index for fast windowed queries (`RunArchive.chart_window`) even on multi-million-line logs.
 
 ## Interactive Prompts and Signals
 

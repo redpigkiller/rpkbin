@@ -27,7 +27,7 @@ def _object(value, allowed, required="", *, name):
 def _text(value, limit=128, *, empty=False):
     if not isinstance(value, str) or not (0 if empty else 1) <= len(value) <= limit:
         raise ValueError("Invalid chart text length or type")
-    if len(value.encode("utf-8")) > limit or any(ord(c) < 32 or c in "<>" for c in value):
+    if len(value.encode("utf-8")) > limit or any(ord(c) < 32 for c in value):
         raise ValueError("Invalid chart text")
     return value
 
@@ -131,13 +131,34 @@ def _series(value, kind, radix):
             raise ValueError("wide series requires at least one item")
         spec["items"] = items
     else:
-        spec = _object(value, "mode id_field path_field value_field value_type bits frac_bits signed radix overrides defaults",
-                       "id_field value_field", name="long series")
+        long_fields = (
+            "type_field", "bits_field", "frac_bits_field",
+            "signed_field", "radix_field", "unit_field", "label_field",
+        )
+        spec = _object(
+            value,
+            "mode id_field path_field value_field value_type bits frac_bits signed radix overrides defaults "
+            + " ".join(long_fields) + " max_signals",
+            "id_field value_field",
+            name="long series",
+        )
         default = "state" if kind == "waveform" else "number"
         typed = _typed(dict(spec, type=spec.pop("value_type", default)), default, radix)
         spec.update({k: _text(spec[k]) for k in ("id_field", "value_field")})
         if spec.get("path_field") is not None:
             spec["path_field"] = _text(spec["path_field"])
+        for field_key in long_fields:
+            if field_key in spec:
+                if spec[field_key] is None:
+                    del spec[field_key]
+                else:
+                    spec[field_key] = _text(spec[field_key])
+        if "max_signals" in spec:
+            max_signals = spec.pop("max_signals")
+            if max_signals is not None:
+                max_signals = _integer(max_signals, 1, 1_000_000)
+                if max_signals != 4096:
+                    spec["max_signals"] = max_signals
         spec.update(typed)
         spec["value_type"] = spec.pop("type")
         overrides = []
@@ -150,10 +171,14 @@ def _series(value, kind, radix):
         spec["overrides"] = overrides
         items = [dict(type=spec["value_type"]), *overrides]
         ids = []
-    defaults = _unique([_text(v, 512) for v in _array(spec.get("defaults", ids[:4]), 16)])
+    defaults = _unique([_text(v, 512) for v in _array(spec.get("defaults", []), 16)])
     if mode == "wide" and set(defaults) - set(ids):
         raise ValueError("Unknown default series")
-    if kind != "waveform" and any(item["type"] != "number" for item in items):
+    if kind != "waveform" and (
+        any(item["type"] != "number" for item in items)
+        or (mode == "long" and any(k in spec for k in (
+            "type_field", "bits_field", "frac_bits_field", "signed_field", "radix_field")))
+    ):
         raise ValueError("Scientific chart series must be numeric")
     spec["defaults"] = defaults
     return spec

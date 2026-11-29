@@ -32,13 +32,25 @@ Because `demo_mcu.py` declares `kind="call"`, `kind="return"`, and `role="flag"`
 ## Syntax
 
 ```bash
-rpk-isasim-gui [-h] [-V] [--script SCRIPT] [--host {127.0.0.1,localhost}] [-p PORT] [--open] [--no-browser] [--max-history MAX_HISTORY] [--call-mnemonics CALL_MNEMONICS] [--return-mnemonics RETURN_MNEMONICS] mcu program
+rpk-isasim-gui [-h] [-V] [--script SCRIPT] [--host {127.0.0.1,localhost}] [-p PORT] [--open] [--no-browser] [--max-history MAX_HISTORY] [--call-mnemonics CALL_MNEMONICS] [--return-mnemonics RETURN_MNEMONICS] [-I INCLUDE_DIR] [-D NAME[=VAL]] [--endian {little,big}] [--case-insensitive] mcu program
 ```
 
 ```python
 from rpkbin.app.isasim_gui import DebugSession, create_server, relocate_breakpoints
 
-session = DebugSession(mcu_path, asm_path, script_path=None, max_history=200, *, call_mnemonics=(), return_mnemonics=())
+session = DebugSession(
+    mcu_path,
+    asm_path,
+    script_path=None,
+    max_history=200,
+    *,
+    call_mnemonics=(),
+    return_mnemonics=(),
+    include_paths=(),
+    defines=None,
+    endian=None,
+    case_sensitive_names=True,
+)
 server = create_server(session, *, host="127.0.0.1", port=8000)
 relocated = relocate_breakpoints(old_lines, new_lines, breakpoints)
 ```
@@ -120,6 +132,12 @@ Adjust `Toolbar` (`Full` / `Compact`), `Source Font` (`10px`-`20px`), `Tables Fo
 | `--max-history MAX_HISTORY` | `-` | `200` | Maximum back-step snapshots (`0` disables history). |
 | `--call-mnemonics LIST` | `-` | `()` | Call mnemonics when the MCU does not declare `kind="call"`. |
 | `--return-mnemonics LIST` | `-` | `()` | Return mnemonics when the MCU does not declare `kind="return"`. |
+| `-I DIR`, `--include-dir DIR` | `-` | `[]` | Repeatable include search directory (`.asm` input only). |
+| `-D NAME[=VAL]` | `-` | `[]` | Repeatable integer constant definition (`NAME` defaults to `1`; `.asm` input only). |
+| `--endian {little,big}` | `-` | `None` | Byte order for multi-byte `.dw` values on 8-bit spaces (`.asm` input only). |
+| `--case-insensitive` | `-` | `False` | Match labels, constants, and named operands case-insensitively (`.asm` input only). |
+
+**Assembly flag restriction**: Passing `-I`, `-D`, `--endian`, or `--case-insensitive` with a `.isa.json` bundle exits with code `2` (just as `DebugSession` raises `UsageError`).
 
 **Mnemonic separator note**: `--call-mnemonics` and `--return-mnemonics` split on commas or whitespace (`re.split(r"[,\s]+", value.strip())`), so quote values containing spaces in a shell (for example `--call-mnemonics "CALL, JSR"` or `--call-mnemonics CALL,JSR`). Matching is case-insensitive and the two lists must be disjoint.
 
@@ -145,10 +163,14 @@ session = DebugSession(
     *,
     call_mnemonics: Iterable[str] = (),
     return_mnemonics: Iterable[str] = (),
+    include_paths: Iterable[str | Path] = (),
+    defines: dict[str, int] | None = None,
+    endian: str | None = None,
+    case_sensitive_names: bool = True,
 )
 ```
 
-`repr(session)` returns `DebugSession('<mcu_path>', '<asm_path>', max_history=<n>)`.
+`repr(session)` returns `DebugSession('<mcu_path>', '<asm_path>', max_history=<n>)`. Passing non-empty `include_paths` or `defines`, non-`None` `endian`, or `case_sensitive_names=False` for a `.isa.json` bundle raises `UsageError`. `reload()` preserves all assembly options for `.asm` programs.
 
 #### Properties
 

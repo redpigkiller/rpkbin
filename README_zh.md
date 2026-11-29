@@ -51,6 +51,22 @@ python -m pip install --upgrade "rpkbin[all]"
 
 安裝後會提供五個 CLI 指令（`rpk-wave`、`rpk-isasim`、`rpk-isasim-gui`、`rpk-mcucc`、`rpk-calc`），各指令也都能以 `python -m rpkbin.<模組>` 執行，並支援 `-V`／`--version`。
 
+### 內建 AI Agent Skill
+
+`rpkbin` 套件內附獨立的 AI 工具組指南（`SKILL.md` 與 `references/`），執行 `pip install rpkbin` 後即可查詢路徑或安裝到各個 Agent：
+
+```bash
+# 印出已安裝套件內附的 skill 目錄路徑
+python -m rpkbin skill path
+
+# 安裝至對應 Agent 的全域 skills 目錄（支援 antigravity、claude、codex、cursor）
+python -m rpkbin skill install --agent antigravity
+python -m rpkbin skill install --agent claude
+
+# 或安裝至自訂目錄（若目標已存在，可加上 --force 覆蓋）
+python -m rpkbin skill install --dest path/to/skills/rpkbin
+```
+
 ## 快速上手：取得第一個可驗證結果
 
 ### 1. Wave：第一次執行批次工作

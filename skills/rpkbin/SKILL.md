@@ -31,6 +31,14 @@ python -m pip install -e ".[calc]"     # + PySide6, qtconsole, ipykernel for cal
 python -m pip install -e ".[all]"      # Full development environment
 ```
 
+## Bundled Skill CLI
+
+```bash
+python -m rpkbin skill path                        # Print installed _skill directory path
+python -m rpkbin skill install --agent antigravity # Or: claude | codex | cursor
+python -m rpkbin skill install --dest DIR          # Copy to custom directory (--force to overwrite)
+```
+
 ## CLI Entry Points
 
 Every CLI accepts `-V` / `--version` and mirrors `python -m <module>`:
@@ -54,6 +62,6 @@ Every CLI accepts `-V` / `--version` and mirrors `python -m <module>`:
 
 ## Reference Docs in Repo
 
-- Human docs (English): [docs/en/README.md](../../docs/en/README.md)
-- Human docs (繁體中文): [docs/zh/README.md](../../docs/zh/README.md)
-- Machine index: [llms.txt](../../llms.txt)
+- Human docs (English): [docs/en/README.md](https://github.com/redpigkiller/rpkbin/blob/main/docs/en/README.md)
+- Human docs (繁體中文): [docs/zh/README.md](https://github.com/redpigkiller/rpkbin/blob/main/docs/zh/README.md)
+- Machine index: [llms.txt](https://github.com/redpigkiller/rpkbin/blob/main/llms.txt)

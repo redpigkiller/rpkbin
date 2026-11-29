@@ -276,15 +276,15 @@ spec = ViewSpec.histogram(id, *, source, axis, series, title=None, options=None,
 
 - `axis`：`{"field": str | None, "label": str, "unit": str, "fallback": ["elapsed", "seq"], "origin": int | float}`。`origin` 必須搭配 `field`（整數支援至 `2**256 - 1`，有限浮點數 `|v| <= 1e150`）。`scatter` 要求 `axis["field"]` 不得為 `None`。
 - `series`：
-  - `"mode": "wide"`：`{"mode": "wide", "items": [{"id", "field", ...}], "defaults": [...]}`（1 至 16 個項目；`defaults` 須為項目 ID 子集，預設取前 4 項）。
-  - `"mode": "long"`：`{"mode": "long", "id_field", "value_field", "path_field", "value_type", "bits", "frac_bits", "signed", "radix", "overrides": [...], "defaults": [...]}`（`overrides` 最多 128 筆、`defaults` 最多 16 筆）。
-  - 型別：`"bit"`、`"bus"`、`"signed_bus"`、`"fxp"`（必填 `frac_bits` `0..256`）、`"state"`、`"number"`。Bus 要求 `bits` 在 `1..256`、`radix` 為 `"hex" | "bin" | "unsigned" | "signed" | "fxp"`。科學圖表（`xy_line`、`scatter`、`histogram`）僅接受 `"number"`。
+  - `"mode": "wide"`：`{"mode": "wide", "items": [{"id", "field", ...}], "defaults": [...]}`（1 至 16 個項目；`defaults` 須為項目 ID 子集，預設為 `[]`）。
+  - `"mode": "long"`：`{"mode": "long", "id_field", "value_field", "path_field", "value_type", "bits", "frac_bits", "signed", "radix", "type_field", "bits_field", "frac_bits_field", "signed_field", "radix_field", "unit_field", "label_field", "max_signals", "overrides": [...], "defaults": [...]}`（`overrides` 最多 128 筆、`defaults` 最多 16 筆且預設為 `[]`；`max_signals` 範圍 `1..1_000_000`，預設 `4096`）。可選的 `*_field` 指標會在首次觀測到該訊號時解析並鎖定中繼資料（`overrides` 仍具最高優先權）；後續出現不一致的中繼資料會將該筆樣本標為 invalid，同時保留已鎖定的訊號定義。
+  - 型別：`"bit"`、`"bus"`、`"signed_bus"`、`"fxp"`（必填 `frac_bits` `0..256`）、`"state"`、`"number"`。Bus 要求 `bits` 在 `1..256`、`radix` 為 `"hex" | "bin" | "unsigned" | "signed" | "fxp"`。`"state"` 除字串外亦接受 `int` 與有限 `float`（經由 `str(value)` 決定性轉為字串，`bool`、`NaN` 與 `Inf` 皆會被拒絕）。科學圖表（`xy_line`、`scatter`、`histogram`）僅接受 `"number"`，並拒絕 `type_field`、`bits_field`、`frac_bits_field`、`signed_field` 與 `radix_field`（但允許 `label_field`、`unit_field` 與 `max_signals`）。
 - `options`：
   - `waveform`：`{"radix": "hex" | "bin" | "unsigned" | "signed" | "fxp"}`
   - `xy_line`：`{"thresholds": [{"series_id", "side": "min"|"max", "value", "label"}]}`（最多 32 條，`(series_id, side)` 不可重複）
   - `scatter`：`{"equal_aspect": bool}`（預設 `False`）
   - `histogram`：`{"bins": int | list[number]}`（預設 `32`；整數 `1..128` 或 `2..129` 個嚴格遞增邊界）
-- Flow 與文字上限：每個 `Flow` 最多 8 個 view、每次發布最多投影 32 個樣本、canonical JSON 總長 `<= 32,688` 位元組（`32 * 1024 - 80`）、一般 view 文字 `<= 128` UTF-8 位元組、series／override／default 的 `id` 與 `label` `<= 512` UTF-8 位元組、禁止 ASCII 控制字元（`< 32`）與 `<`／`>`、數值須有限（`|int| <= 2**53 - 1`、`|float| <= 1e150`）。
+- Flow 與文字上限：每個 `Flow` 最多 8 個 view、每次發布最多投影 32 個樣本、canonical JSON 總長 `<= 32,688` 位元組（`32 * 1024 - 80`）、一般 view 文字 `<= 128` UTF-8 位元組、series／override／default 的 `id` 與 `label` `<= 512` UTF-8 位元組、禁止 ASCII 控制字元（`< 32`；允許 `<` 與 `>`）、數值須有限（`|int| <= 2**53 - 1`、`|float| <= 1e150`）。
 
 ## 範例
 

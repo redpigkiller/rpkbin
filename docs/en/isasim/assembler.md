@@ -19,6 +19,16 @@ image = assemble(
     case_sensitive_names=True,
 )
 image = Assembly.load(mcu, path)
+image = Assembly.from_external(
+    mcu,
+    cells=cells,
+    sources=sources,
+    main_key=main_key,
+    records=(),
+    symbols=None,
+    constants=None,
+    case_sensitive_names=True,
+)
 sim.load_assembly(image)
 rows = sim.source_context(where=None, *, context=2)
 ```
@@ -31,6 +41,7 @@ rpk-isasim assemble MCU.py SOURCE.asm [-o OUTPUT] [--listing LISTING] [-I DIR]..
 
 - `Operand(...)` attaches signedness, PC-relative addressing (`"pc"` or `"next_pc"`), named enum values, or inclusive integer ranges to an instruction pattern field.
 - `assemble(mcu, source, ...)` runs preprocessing and two-pass layout/encoding to return an `Assembly` object.
+- `Assembly.from_external(mcu, *, cells=..., sources=..., main_key=..., ...)` validates pre-built program cells, source files, `SourceRecord` mappings, symbols, and constants from an external compiler or linker into an `"isasim-external-1"` `Assembly`.
 - `Assembly.load(mcu, path)` verifies the stored SHA-256 hashes, ISA fingerprint, and rebuilt cells before returning an `Assembly`.
 - `Simulator.load_assembly(image)` atomically replaces program memory and binds source lines for `source_context()`, `source_line()`, and `filename:line` / `:line` breakpoints.
 - `rpk-isasim assemble` writes `<source_parent>/<source_stem>.isa.json` unless `-o` / `--output` specifies another path.
@@ -158,9 +169,10 @@ halted 2
 | `Assembly.records()` | `tuple[SourceRecord, ...]` | Emitted `SourceRecord(addr, file, line, cells, is_instruction)` items in listing order. |
 | `Assembly.listing()` | `str` | Formatted address, cell hex, `file:line`, and source line text. |
 | `Assembly.save(path)` | `None` | Writes UTF-8 JSON (LF newlines, no BOM). |
+| `Assembly.from_external(mcu, *, cells, sources, main_key, records=(), symbols=None, constants=None, case_sensitive_names=True)` | `Assembly` | Builds a validated `"isasim-external-1"` `Assembly` from external cells, sources, and `SourceRecord` entries. |
 | `Assembly.load(mcu, path)` | `Assembly` | Validates format, SHA-256 digests, ISA hash, and rebuilt payload. |
 
-Programs with no preprocessing directives and default `defines`, `endian`, and `case_sensitive_names=True` emit `"isasim-assembly-1"`. Any preprocessing directive, non-empty `defines`, explicit `endian`, or `case_sensitive_names=False` emits `"isasim-assembly-2"` (storing `"sources"`, `"main"`, `"sources_sha256"`, `"options"`, `"includes"`, and `"constants"`). `Assembly.load()` checks internal consistency and ISA fingerprint compatibility (`load_mcu()` hashes the MCU file bytes; imported helper modules are outside that hash).
+Programs with no preprocessing directives and default `defines`, `endian`, and `case_sensitive_names=True` emit `"isasim-assembly-1"`. Any preprocessing directive, non-empty `defines`, explicit `endian`, or `case_sensitive_names=False` emits `"isasim-assembly-2"` (storing `"sources"`, `"main"`, `"sources_sha256"`, `"options"`, `"includes"`, and `"constants"`). External toolchains construct `"isasim-external-1"` via `Assembly.from_external()` (storing `"main"`, `"sources"`, `"sources_sha256"`, `"options": {"case_sensitive_names": ...}`, `"cells"`, `"symbols"`, `"constants"`, and `"lines"`), validating non-empty `cells`/`sources`, `main_key in sources`, exact `int`/`bool` types, non-overlapping `SourceRecord` entries matching `cells` and 1-based source line bounds, and unique names across `symbols` and `constants` when `case_sensitive_names=False`. `Assembly.load()` checks internal consistency and ISA fingerprint compatibility across all three formats (`load_mcu()` hashes the MCU file bytes; imported helper modules are outside that hash).
 
 ### Example 2: Inspect `SourceRecord` and Source Breakpoints
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rpkbin"
-version = "0.3.0"
+version = "0.4.0"
 description = "General-purpose utilities for IC design and verification workflows (MapBV, TablePack, JobCore, Flow, Wave, Calc, ISA simulation, mcucc)."
 readme = "README.md"
 authors = [
@@ -22,6 +22,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Operating System :: OS Independent",
     "Development Status :: 4 - Beta",
 ]
@@ -49,6 +50,7 @@ rpk-mcucc = "rpkbin.mcucc.cli:main"
 include = ["rpkbin*"]
 
 [tool.setuptools.package-data]
+"rpkbin" = ["_skill/SKILL.md", "_skill/references/*.md"]
 "rpkbin.app.calc.ui" = ["assets/*.png", "assets/*.ico"]
 "rpkbin.wave" = ["*.js", "static/*.html", "static/*.css", "static/*.js"]
 "rpkbin.app.isasim_gui" = ["static/*.html"]

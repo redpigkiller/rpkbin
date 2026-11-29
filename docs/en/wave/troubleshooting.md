@@ -28,7 +28,8 @@ Diagnosis and fixes for common Wave execution, UI, Flow, and archive issues.
 
 ## Waveform Controls Look Incomplete
 
-- **Missing expected signals or extra signals appear**: Open **Get Signals (`g`)** and press **Defaults** to reset back to declared view defaults (or the first 8 signals in `long` mode) and clear row overrides.
+- **Missing expected signals or empty canvas**: Views without explicit `defaults` start with an empty selection (`[]`). Open **Get Signals (`g`)** to add signals, or press **Defaults** to reset back to declared view defaults and clear row overrides.
+- **No chart appears for a Flow without `views`, or a warning banner appears**: Wave does not synthesize automatic fallback charts when `Flow(..., views=())` has no views. If a declared view shows a warning banner above the chart area, inspect `chart_meta()["views"][i]["diagnostics"]` for `overflow` (exceeded `max_signals`, default `4096`), `malformed` records, or `invalid` samples/metadata contradictions.
 - **`Expand Bits [msb:0]` is disabled or missing**: Bit expansion applies only to vectors with width `<= 64` bits.
 - **Fewer slices appear than expected**: **Bit Select `[msb:lsb]`…** displays at most **16** slices per signal.
 - **`Left`/`Right` arrow keys vs `n`/`N` seem to jump differently**: `Left`/`Right` arrows step Cursor A to transitions on the currently selected signal row (regardless of `By:`), whereas `n`/`N` follow the **`By:`** condition selector (`Any Edge`, `Rising`, `Falling`, `= Bus Value`).

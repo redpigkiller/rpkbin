@@ -10,7 +10,7 @@ Standalone, thread-safe streaming line parser, stateful analyzer, event automati
 - `Automation(name, *, reports=(), on_event=None, enabled=True, state_factory=dict)`
 - `Binding(source, handler)` — Explicit link between a `Parser`/`Analyzer` and a handler `(item, ctx)`.
 - `AnalysisReport(name, *, result=None, reason='', values=None, evidence=None)`
-- `ViewSpec` — Use helpers such as `ViewSpec.xy_line(id, *, source, axis={"field": ...}, series={"mode": "wide", "items": [...]}, title=None, options=None, report_name=None)` (or `waveform`/`scatter`/`histogram`).
+- `ViewSpec` — Use helpers such as `ViewSpec.xy_line(id, *, source, axis={"field": ...}, series={"mode": "wide", "items": [...]}, title=None, options=None, report_name=None)` (or `waveform`/`scatter`/`histogram`). Both `"wide"` and `"long"` default `defaults` to `[]`; `"long"` also supports `max_signals` (default `4096`) and dynamic metadata pointers (`type_field`, `bits_field`, `frac_bits_field`, `signed_field`, `radix_field`, `unit_field`, `label_field`; scientific charts allow only `label_field`, `unit_field`, `max_signals`). `"state"` accepts `str`, `int`, and finite `float` (`bool`/`NaN`/`Inf` rejected); chart text allows `<` and `>` while forbidding ASCII `< 32`.
 - `FlowSession(flow, *, publish=None, execution_provider=None, clock_enabled=False, automation_enabled=False, control=None, on_automation_idle=None)`
   - Context manager: `with FlowSession(flow) as sess:` ensures `close()` seals unfinished sessions as `INCOMPLETE`.
   - Methods: `start()`, `feed(line, evidence=None)`, `tick(elapsed=None)`, `emit_event(name, data=None)`, `finish(complete=True, execution=None)`, `wait_automation(timeout=2.0)`, `snapshot()`, `close()`.

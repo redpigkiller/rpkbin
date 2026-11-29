@@ -43,7 +43,8 @@ Switch subtabs between **Parsed Records**, **Analysis Reports**, and **Automatio
 ### Signal Picker and Hierarchy
 
 - **Get Signals (`g`)**: Search signals by substring, glob, or regex, add signals to the active view, replace selection, or group signals under named headings (`Shift+G` groups into `= G...`).
-- **Defaults**: Clicking **Defaults** resets displayed signals to the view's declared defaults (or the first **8** signals in `long` waveform views when no defaults are configured, and at most **1** in histogram mode) and clears custom row overrides.
+- **Defaults**: Clicking **Defaults** resets displayed signals to the view's declared defaults (`[]` when omitted, leaving the canvas empty until you add signals; at most **1** in histogram mode) and clears custom row overrides.
+- **Projection Warning Banner**: If the active view hits its per-view signal limit (`max_signals`, default `4096`), skips malformed records, or flags invalid samples/metadata contradictions, a warning banner appears above the chart area even when no signals are selected.
 - **Row Drag-Into-Group**: Drag a signal row onto the middle zone (`28% to 72%` row height) of a group row to move it inside and automatically expand that group. Dropping near the top or bottom edge reorders above or below the row.
 - **Bit Expansion and Slicing**: Right-click or use the row menu for **Expand Bits `[msb:0]`** (available when vector width is `<= 64` bits) and **Bit Select `[msb:lsb]`…** (displays up to **16** slices per signal).
 - **Waveform File Browser**: Load `.rc`, `.vcd`, or `.json` files via the Waveform File browser dialog (**Back**, **Forward**, **Parent folder**, **Refresh**, folder shortcuts, and **Browse Local…** when opening a local OS file). Also export waveform traces as VCD (`export_vcd`).

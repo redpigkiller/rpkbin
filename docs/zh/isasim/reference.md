@@ -120,6 +120,7 @@ image = assemble(
     case_sensitive_names=True,
 )
 image = Assembly(mcu, source, *, filename="<string>", include_paths=(), defines=None, endian=None, case_sensitive_names=True)
+image = Assembly.from_external(mcu, *, cells, sources, main_key, records=(), symbols=None, constants=None, case_sensitive_names=True)
 image = Assembly.load(mcu, path)
 ```
 
@@ -139,7 +140,8 @@ image = Assembly.load(mcu, path)
 | `records()` | `tuple[SourceRecord, ...]` | 依 listing 順序傳回 `SourceRecord(addr, file, line, cells, is_instruction)`。 |
 | `listing()` | `str` | 格式化的位址、cell 十六進位、`file:line` 與來源行文字。 |
 | `save(path)` | `None` | 寫入 UTF-8 `.isa.json` bundle（LF 換行）。 |
-| `Assembly.load(mcu, path)` | `Assembly` | 從 bundle 載入並驗證雜湊、ISA 指紋與重建後的 cell。 |
+| `Assembly.from_external(mcu, *, cells, sources, main_key, records=(), symbols=None, constants=None, case_sensitive_names=True)` | `Assembly` | 驗證外部產生的 cell、原始碼、`SourceRecord`、符號與常數並建立 `"isasim-external-1"` bundle。 |
+| `Assembly.load(mcu, path)` | `Assembly` | 從 bundle（`isasim-assembly-1`、`isasim-assembly-2` 或 `isasim-external-1`）載入並驗證雜湊、ISA 指紋與重建後的 cell。 |
 | `repr(image)` | `str` | `Assembly('<filename>', cells=<n>, symbols=<n>)`。 |
 
 ## `Simulator`

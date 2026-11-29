@@ -961,6 +961,7 @@ class RunArchive(_ArchiveReaderQueries, _ArchiveFlowQueries, _ArchiveChartQuerie
                 finally:
                     try:
                         if not self.error:
+                            self._writer.execute("PRAGMA busy_timeout=50")
                             busy = 0
                             for attempt in range(10):
                                 row = self._writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()

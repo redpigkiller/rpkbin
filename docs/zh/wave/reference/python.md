@@ -202,7 +202,7 @@ with RunArchive(path, *, create=False, run_id=None, source_path=None) as archive
 | `flow_page`、`flow_text`、`flow_report_names` | `flow_page(..., stage=None, producer=None, kind=None, report_name=None, conditions=None, limit=100)` | 分頁查詢解析記錄、分析報表與完整內容。 |
 | `flow_latest`、`flow_latest_text` | `flow_latest(job_id, attempt_id, *, stage, producer=None, report_name=None, mode="record", ...)` | 檢視最新一筆記錄或逐欄合併結果（`flow_latest_text` 預設 `mode="fields"`）。 |
 | `automation_history` | `automation_history(job_id, attempt_id, *, producer=None, after=None, before=None, limit=100)` | 分頁讀取自動化觸發事件與動作回執。 |
-| `chart_meta`、`chart_series`、`chart_window`、`chart_find` | 索引圖表與波形查詢 | 查詢宣告的 `ViewSpec` 圖表或自動圖表數值投影（`axis="time"`、`mode="raw"`/`"buckets"`）。 |
+| `chart_meta`、`chart_series`、`chart_window`、`chart_find` | 索引圖表與波形查詢 | 查詢宣告的 `ViewSpec` 圖表（`axis="time"`、`mode="raw"`/`"overview"`）；未宣告檢視時 `chart_meta` 回傳 `views=[]`，並提供每個檢視的 `invalid`、`overflow`、`malformed`、`dropped`、`signal_limit` 診斷資訊。 |
 | `export_vcd` | `export_vcd(job_id, attempt_id, *, view_id, as_of_seq=None, series=None, axis="time")` | 將波形檢視匯出為 VCD 格式字串（`str`）。 |
 | `replay`、`save_attempt`、`delete_unstarted_attempt`、`set_outcome`、`record_batch`、`bind_source`、`flush`、`close` | 生命週期與寫入工具 | 開啟重播上下文（`replay(attempt_id)`）、管理預覽列、寫入結果、強制同步與關閉（`clean=True`）。 |
 
@@ -217,7 +217,7 @@ with RunArchive(path, *, create=False, run_id=None, source_path=None) as archive
 | `ReanalysisSource` | `ReanalysisSource(archive, run_id, *, flow_path=None)` | 從既有封存檔重播保存的原始記錄到受信任 `.py` 檔案（`flow_path`）所匯出的 `flow`。 |
 | `SourceResult` | `SourceResult(snapshot, archive_path, complete, reason, capabilities, archive_error=None)` | 獨立執行資料來源 `.run(...)` 的回傳物件。 |
 | `load_work_file` | `load_work_file(target, *, reload_modules=False) -> WaveWorkspace` | 匯入受信任的 `.py` 工作檔並取得其中的 `workspace` 或 `manager`。 |
-| `run_headless` | `run_headless(manager, *, timeout=None, source_mode=False) -> int` | 以終端機無頭模式執行 `WaveWorkspace` 直到結束或逾時，回傳結束代碼 `0` 或 `1`。 |
+| `run_headless` | `run_headless(manager, *, timeout=None, source_mode=False) -> int` | 以終端機無頭模式執行 `WaveWorkspace` 直到結束或逾時，回傳結束代碼 `0`、`1`、`2`、`3`（`source_mode=True` 完整完成但結果為 `FAIL`）或 `130`（中斷）。 |
 | `build_demo_workspace` | `build_demo_workspace() -> WaveWorkspace` | 建立 `--demo` 使用的有限示範工作區。 |
 | `configure_columns` | `rpkbin.wave.columns.configure_columns(manager, columns)` | 在工作管理員中設定網頁介面顯示的自訂工作欄位。 |
 | `main` | `main(argv=None) -> int` | `rpk-wave` 命令列的主入口函式。 |
@@ -251,7 +251,7 @@ with RunArchive(path, *, create=False, run_id=None, source_path=None) as archive
 - **`Automation(name, *, reports=(), on_event=None, enabled=True, state_factory=dict)`**
   - 訂閱分析器報表或 `on_event` 事件（`FlowEvent`），可呼叫 `ctx.actions.send(...)`、`stop()`、`force_stop()`、`interrupt()` 或 `signal(...)`，回傳 `ActionOutcome` 收據。
 - **`ViewSpec(id, kind, *, source, axis, series, title=None, options=None, report_name=None)`**
-  - `source` 接受 `Parser`/`Analyzer` 物件或 `{"stage": ..., "producer": ...}` 字典（分析器可選填 `"report_name"`）；`series` 則為包含 `"mode": "wide"`（`"items": [...]`）或 `"mode": "long"`（`"id_field"`、`"value_field"`）的字典。類別建構函式包含 `ViewSpec.waveform(...)`、`ViewSpec.xy_line(...)`、`ViewSpec.scatter(...)`、`ViewSpec.histogram(...)` 以及 `.to_json()`。
+  - `source` 接受 `Parser`/`Analyzer` 物件或 `{"stage": ..., "producer": ...}` 字典（分析器可選填 `"report_name"`）；`series` 則為包含 `"mode": "wide"`（`"items": [...]`）或 `"mode": "long"`（`"id_field"`、`"value_field"`，可選 `"max_signals"` 預設 `4096` 及動態中繼資料指標 `type_field`、`bits_field`、`frac_bits_field`、`signed_field`、`radix_field`、`unit_field`、`label_field`）的字典，兩者 `"defaults"` 皆預設為 `[]`。類別建構函式包含 `ViewSpec.waveform(...)`、`ViewSpec.xy_line(...)`、`ViewSpec.scatter(...)`、`ViewSpec.histogram(...)` 以及 `.to_json()`。
 - **`FlowSession`**：可在不啟動 `WaveWorkspace` 的情境下單獨執行 `Flow`，提供 `.start()`、`.feed(line)`、`.tick(elapsed)`、`.emit_event(name, data)`、`.wait_automation()`、`.finish()`、`.snapshot()` 與 `.close()`。
 
 ---

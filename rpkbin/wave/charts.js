@@ -897,6 +897,7 @@ const ChartWorkspace = (() => {
       if (snap && result.views.some(item => item.id === snap.viewId)) {
         const nextView = result.views.find(item => item.id === snap.viewId);
         view = nextView;
+        updateWarningBanner();
         const d = detail.flow;
         profileKey = JSON.stringify([d?.name, d?.version, metadata.spec_version, metadata.digest, nextView.id]);
         selected = snap.selected;
@@ -938,7 +939,10 @@ const ChartWorkspace = (() => {
         return;
       }
       if (result.views.length) chooseView(node('chartViewSelect')?.value);
-      else status(result.diagnostics[0] || 'No chart samples yet.', '');
+      else {
+        clearView();
+        status(result.diagnostics[0] || 'No chart samples yet.', '');
+      }
     });
   }
 
@@ -1028,6 +1032,7 @@ const ChartWorkspace = (() => {
     if (node('chartSignalTree')) node('chartSignalTree').replaceChildren();
     if (node('chartAddSignals')) node('chartAddSignals').disabled = true;
     syncModeVisibility();
+    updateWarningBanner();
     updateCursorSummary();
     if (node('chartFindOp') && node('chartFindValue')) {
       ChartControls.resetFind(node('chartFindOp'), node('chartFindValue'));
@@ -1112,11 +1117,47 @@ const ChartWorkspace = (() => {
     renderLanes();
   }
 
+  function updateWarningBanner() {
+    const banner = node('chartWarningBanner');
+    if (!banner) return;
+    const diag = view?.diagnostics;
+    const overflow = Number(diag?.overflow || 0);
+    const malformed = Number(diag?.malformed || 0);
+    const invalid = Number(diag?.invalid || 0);
+    const extraDropped = (overflow === 0 && malformed === 0) ? Number(diag?.dropped || 0) : 0;
+    const parts = [];
+    if (overflow > 0) {
+      const limit = diag?.signal_limit;
+      parts.push(
+        limit != null
+          ? `${overflow.toLocaleString()} sample(s) dropped (signal limit ${Number(limit).toLocaleString()} reached)`
+          : `${overflow.toLocaleString()} sample(s) dropped (signal limit reached)`
+      );
+    }
+    if (malformed > 0) {
+      parts.push(`${malformed.toLocaleString()} malformed record(s) skipped`);
+    }
+    if (extraDropped > 0) {
+      parts.push(`${extraDropped.toLocaleString()} sample(s) dropped`);
+    }
+    if (invalid > 0) {
+      parts.push(`${invalid.toLocaleString()} invalid sample(s)`);
+    }
+    if (!parts.length) {
+      banner.textContent = '';
+      banner.hidden = true;
+      return;
+    }
+    banner.textContent = 'Chart warnings: ' + parts.join(' · ');
+    banner.hidden = false;
+  }
+
   function chooseView(id) {
     const next = metadata.views.find(item => item.id === id);
     clearView();
     view = next;
     if (!view) return;
+    updateWarningBanner();
     const d = detail.flow;
     profileKey = JSON.stringify([d?.name, d?.version, metadata.spec_version, metadata.digest, id]);
     const stored = profile(profileKey);
@@ -1351,7 +1392,7 @@ const ChartWorkspace = (() => {
         ...directory.map(item => item.id),
         ...selectedSignalIds(),
         ...clipboardSignalIds(),
-        ...view.series.defaults,
+        ...(view.series.defaults || []),
       ]);
       for (const id of definitions.keys()) if (!retained.has(id)) definitions.delete(id);
       renderDirectory();
@@ -1360,8 +1401,7 @@ const ChartWorkspace = (() => {
       }
       if (!initial) return;
       if (selected === null) {
-        selected = view.series.defaults.length ? view.series.defaults.slice() :
-          view.series.mode === 'long' ? directory.slice(0, 8).map(item => item.id) : [];
+        selected = (view.series.defaults && view.series.defaults.length) ? view.series.defaults.slice() : [];
       }
       if (view.kind === 'histogram') selected = selectedSignalIds().slice(0, 1);
       const unresolved = selectedSignalIds().filter(id => !definitions.has(id));
@@ -3106,7 +3146,7 @@ const ChartWorkspace = (() => {
         hi: range[1],
         inclusive: true,
         series: JSON.stringify(chosen().map(item => item.id)),
-        mode: view.id === '__auto__' || fraction < .05 ? 'raw' : 'overview',
+        mode: fraction < .05 ? 'raw' : 'overview',
         buckets,
       };
       status('Reading chart window…', '');
@@ -3205,13 +3245,13 @@ const ChartWorkspace = (() => {
       'Scanned through ' + fmt(data.coverage?.[0]) + ' · remaining range unknown';
     if (data.kind === 'scatter') text += ' · ' + data.points.length + '/' + data.valid + ' valid points' +
       (data.sampled ? ' sampled' : '');
-    if (view.id === '__auto__') text += ' · latest ≤100 Parser records';
     if (view.diagnostics?.invalid || view.diagnostics?.dropped) {
-      text += ' · ' + (view.diagnostics.invalid + view.diagnostics.dropped) + ' projection diagnostics';
+      text += ' · ' + ((view.diagnostics.invalid || 0) + (view.diagnostics.dropped || 0)) + ' projection diagnostics';
     }
     if (data.health?.error) text += ' · Archive save failed';
     else if (!data.health?.closed_cleanly) text += ' · Committed prefix';
     status('', text);
+    updateWarningBanner();
     scheduleBasePaint();
   }
 
@@ -4695,8 +4735,7 @@ const ChartWorkspace = (() => {
     }
     node('chartMoreSignals')?.addEventListener('click', () => loadDirectory(true));
     node('chartResetSignals')?.addEventListener('click', () => {
-      selected = view.series.defaults.length ? view.series.defaults.slice() :
-        view.series.mode === 'long' ? [...definitions.keys()].slice(0, 8) : [];
+      selected = (view.series.defaults && view.series.defaults.length) ? view.series.defaults.slice() : [];
       if (view.kind === 'histogram') selected = selected.slice(0, 1);
       settings = new Map();
       selectionChanged();

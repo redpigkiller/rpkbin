@@ -9,6 +9,8 @@ import operator as _operator
 import os
 import re as _re
 import string as _string
+from collections.abc import Iterable as _Iterable
+from collections.abc import Mapping as _Mapping
 from dataclasses import dataclass as _dataclass
 from pathlib import Path as _Path
 
@@ -597,6 +599,169 @@ class Assembly:
             definitions[key][0]: addr for key, addr in context.labels.items()
         }
 
+    @classmethod
+    def from_external(
+        cls,
+        mcu: MCU,
+        *,
+        cells: _Mapping[int, int],
+        sources: _Mapping[str, str],
+        main_key: str,
+        records: _Iterable[SourceRecord] = (),
+        symbols: _Mapping[str, int] | None = None,
+        constants: _Mapping[str, int] | None = None,
+        case_sensitive_names: bool = True,
+    ) -> Assembly:
+        """Build a validated Assembly bundle from an external compiler or linker."""
+        if not isinstance(mcu, MCU):
+            raise AssemblyError(f"mcu={mcu!r}: expected MCU")
+        mcu._validate()
+        cell_bits = mcu._spaces[mcu._program]["cell_bits"]
+        size = mcu._spaces[mcu._program]["size"]
+        isa_hash = _isa_hash(mcu)
+        if type(case_sensitive_names) is not bool:
+            raise AssemblyError(
+                f"case_sensitive_names={case_sensitive_names!r}: expected bool"
+            )
+        if not isinstance(sources, _Mapping) or not sources:
+            raise AssemblyError("sources must be a non-empty mapping")
+        sources_dict: dict[str, str] = {}
+        for key, value in sources.items():
+            if not isinstance(key, str) or not key or not isinstance(value, str):
+                raise AssemblyError(f"invalid source entry {key!r}")
+            try:
+                key.encode("utf-8")
+                value.encode("utf-8")
+            except UnicodeError as error:
+                raise AssemblyError(
+                    f"{key!r}:1: expected valid UTF-8 source and filename"
+                ) from error
+            sources_dict[key] = value
+        if (
+            not isinstance(main_key, str)
+            or not main_key
+            or main_key not in sources_dict
+        ):
+            raise AssemblyError(f"main_key={main_key!r}: must be a key in sources")
+        if not isinstance(cells, _Mapping) or not cells:
+            raise AssemblyError("cells must be a non-empty mapping")
+        limit = 1 << cell_bits
+        cells_map: dict[int, int] = {}
+        for addr, cell in cells.items():
+            if type(addr) is not int or not 0 <= addr < size:
+                raise AssemblyError(
+                    f"cell address {addr!r} outside program range 0..{size - 1}"
+                )
+            if type(cell) is not int or not 0 <= cell < limit:
+                raise AssemblyError(
+                    f"cell {addr} value {cell!r} outside range 0..{limit - 1}"
+                )
+            cells_map[addr] = cell
+        cells_map = dict(sorted(cells_map.items()))
+        if isinstance(records, (str, bytes, bytearray, _Mapping)) or not isinstance(
+            records, _Iterable
+        ):
+            raise AssemblyError("records must be an iterable of SourceRecord")
+        line_counts = {key: len(text.splitlines()) for key, text in sources_dict.items()}
+        seen_record_addrs: set[int] = set()
+        record_list: list[SourceRecord] = []
+        for rec in records:
+            if not isinstance(rec, SourceRecord):
+                raise AssemblyError(f"record={rec!r}: expected SourceRecord")
+            if type(rec.addr) is not int or not 0 <= rec.addr < size:
+                raise AssemblyError(
+                    f"record addr={rec.addr!r} outside program range 0..{size - 1}"
+                )
+            if not isinstance(rec.file, str) or rec.file not in sources_dict:
+                raise AssemblyError(
+                    f"record file={rec.file!r}: unknown source file"
+                )
+            max_line = line_counts[rec.file]
+            if type(rec.line) is not int or not 1 <= rec.line <= max_line:
+                raise AssemblyError(
+                    f"record line={rec.line!r} outside {rec.file!r} range 1..{max_line}"
+                )
+            if not isinstance(rec.cells, tuple) or not rec.cells:
+                raise AssemblyError(
+                    "record cells must be a non-empty tuple of ints"
+                )
+            if rec.addr + len(rec.cells) > size:
+                raise AssemblyError(
+                    f"record at {rec.addr} length {len(rec.cells)} outside program range"
+                )
+            if any(type(c) is not int or not 0 <= c < limit for c in rec.cells):
+                raise AssemblyError(
+                    f"record cells {rec.cells!r} outside range 0..{limit - 1}"
+                )
+            if type(rec.is_instruction) is not bool:
+                raise AssemblyError(
+                    f"record is_instruction={rec.is_instruction!r}: expected bool"
+                )
+            for offset, cell in enumerate(rec.cells):
+                pos = rec.addr + offset
+                if pos in seen_record_addrs:
+                    raise AssemblyError(f"overlapping source record at cell {pos}")
+                if pos not in cells_map or cells_map[pos] != cell:
+                    raise AssemblyError(f"source record mismatch at cell {pos}")
+                seen_record_addrs.add(pos)
+            record_list.append(rec)
+        symbols = {} if symbols is None else symbols
+        constants = {} if constants is None else constants
+        if not isinstance(symbols, _Mapping):
+            raise AssemblyError("symbols must be a mapping or None")
+        if not isinstance(constants, _Mapping):
+            raise AssemblyError("constants must be a mapping or None")
+        name_key = _name_key(case_sensitive_names)
+        seen_names: set[str] = set()
+        symbols_dict: dict[str, int] = {}
+        for name, addr in symbols.items():
+            if (
+                not isinstance(name, str)
+                or not name
+                or type(addr) is not int
+                or not 0 <= addr < size
+            ):
+                raise AssemblyError(
+                    f"symbol {name!r}={addr!r}: invalid name or address"
+                )
+            key = name_key(name)
+            if key in seen_names:
+                raise AssemblyError(f"duplicate name {name!r}")
+            seen_names.add(key)
+            symbols_dict[name] = addr
+        constants_dict: dict[str, int] = {}
+        for name, value in constants.items():
+            if not isinstance(name, str) or not name or type(value) is not int:
+                raise AssemblyError(
+                    f"constant {name!r}={value!r}: invalid name or integer"
+                )
+            key = name_key(name)
+            if key in seen_names:
+                raise AssemblyError(f"duplicate name {name!r}")
+            seen_names.add(key)
+            constants_dict[name] = value
+
+        image = cls.__new__(cls)
+        image._format = "isasim-external-1"
+        image._isa_hash = isa_hash
+        image._cell_bits = cell_bits
+        image._source = sources_dict[main_key]
+        image._filename = main_key
+        image._sources = sources_dict
+        image._includes = []
+        image._defines = {}
+        image._endian = None
+        image._case_sensitive_names = case_sensitive_names
+        image._cells = cells_map
+        image._entries = tuple(
+            (rec.addr, rec.cells, rec.line, rec.is_instruction)
+            for rec in record_list
+        )
+        image._entry_files = [rec.file for rec in record_list]
+        image._symbols = symbols_dict
+        image._constants = constants_dict
+        return image
+
     def __repr__(self) -> str:
         return (
             f"Assembly({self._filename!r}, cells={len(self._cells)}, "
@@ -636,6 +801,17 @@ class Assembly:
             yield (*entry, file)
 
     def _rebuild(self, mcu):
+        if self._format == "isasim-external-1":
+            return Assembly.from_external(
+                mcu,
+                cells=self._cells,
+                sources=self._sources,
+                main_key=self._filename,
+                records=self.records(),
+                symbols=self._symbols,
+                constants=self._constants,
+                case_sensitive_names=self._case_sensitive_names,
+            )
         image = Assembly.__new__(Assembly)
         image._assemble(
             mcu,
@@ -650,6 +826,33 @@ class Assembly:
         return image
 
     def _payload(self):
+        if self._format == "isasim-external-1":
+            return {
+                "format": self._format,
+                "isa_hash": self._isa_hash,
+                "cell_bits": self._cell_bits,
+                "main": self._filename,
+                "sources": self._sources,
+                "sources_sha256": {
+                    key: _digest(value) for key, value in self._sources.items()
+                },
+                "options": {
+                    "case_sensitive_names": self._case_sensitive_names,
+                },
+                "cells": [list(pair) for pair in sorted(self._cells.items())],
+                "symbols": self._symbols,
+                "constants": self._constants,
+                "lines": [
+                    {
+                        "addr": addr,
+                        "file": file,
+                        "line": line,
+                        "cells": list(cells),
+                        "instruction": instruction,
+                    }
+                    for addr, cells, line, instruction, file in self._located_entries()
+                ],
+            }
         payload = {
             "format": self._format,
             "isa_hash": self._isa_hash,
@@ -708,20 +911,21 @@ class Assembly:
         if not isinstance(data, dict):
             raise LoadError(f"path={str(path)!r}: invalid assembly bundle")
         format_name = data.get("format")
-        formats = ("isasim-assembly-1", "isasim-assembly-2")
+        formats = ("isasim-assembly-1", "isasim-assembly-2", "isasim-external-1")
         if isinstance(format_name, str) and format_name not in formats:
             raise LoadError(
                 f"path={str(path)!r}: unknown assembly format {format_name!r}; supported: {', '.join(formats)}"
             )
-        source, filename = data.get("source"), data.get("filename")
-        if (
-            format_name not in formats
-            or not isinstance(source, str)
-            or not isinstance(filename, str)
-        ):
+        if format_name not in formats:
             raise LoadError(f"path={str(path)!r}: invalid assembly bundle")
+        if format_name != "isasim-external-1":
+            source, filename = data.get("source"), data.get("filename")
+            if not isinstance(source, str) or not isinstance(filename, str):
+                raise LoadError(f"path={str(path)!r}: invalid assembly bundle")
         try:
-            if format_name == "isasim-assembly-1":
+            if format_name == "isasim-external-1":
+                image = cls._load_external(mcu, data)
+            elif format_name == "isasim-assembly-1":
                 image = cls(mcu, source, filename=filename)
             else:
                 image = cls._load_expanded(mcu, data, source, filename)
@@ -738,6 +942,79 @@ class Assembly:
                 f"path={str(path)!r}: invalid assembly bundle: {error}"
             ) from error
         return image
+
+    @classmethod
+    def _load_external(cls, mcu, data):
+        main = data.get("main")
+        sources = data.get("sources")
+        sources_sha256 = data.get("sources_sha256")
+        options = data.get("options")
+        cells_raw = data.get("cells")
+        symbols = data.get("symbols")
+        constants = data.get("constants")
+        lines_raw = data.get("lines")
+        if not isinstance(options, dict) or options.keys() != {"case_sensitive_names"}:
+            raise AssemblyError("invalid external bundle options")
+        if type(options["case_sensitive_names"]) is not bool:
+            raise AssemblyError("invalid external bundle case_sensitive_names")
+        if not isinstance(sources, dict) or any(
+            not isinstance(key, str) or not isinstance(text, str)
+            for key, text in sources.items()
+        ):
+            raise AssemblyError("invalid external bundle sources")
+        expected_hashes = {key: _digest(text) for key, text in sources.items()}
+        if sources_sha256 != expected_hashes:
+            raise AssemblyError("sources_sha256 does not match captured sources")
+        if not isinstance(cells_raw, list):
+            raise AssemblyError("invalid external bundle cells")
+        cells: dict[int, int] = {}
+        for item in cells_raw:
+            if (
+                not isinstance(item, list)
+                or len(item) != 2
+                or type(item[0]) is not int
+                or type(item[1]) is not int
+            ):
+                raise AssemblyError("invalid external bundle cells entry")
+            if item[0] in cells:
+                raise AssemblyError(f"duplicate cell address {item[0]}")
+            cells[item[0]] = item[1]
+        if not isinstance(symbols, dict) or not isinstance(constants, dict):
+            raise AssemblyError("invalid external bundle symbols or constants")
+        if not isinstance(lines_raw, list):
+            raise AssemblyError("invalid external bundle lines")
+        records: list[SourceRecord] = []
+        for entry in lines_raw:
+            if not isinstance(entry, dict) or entry.keys() != {
+                "addr",
+                "file",
+                "line",
+                "cells",
+                "instruction",
+            }:
+                raise AssemblyError("invalid external bundle line entry")
+            entry_cells = entry["cells"]
+            if not isinstance(entry_cells, list):
+                raise AssemblyError("invalid external bundle line cells")
+            records.append(
+                SourceRecord(
+                    entry["addr"],
+                    entry["file"],
+                    entry["line"],
+                    tuple(entry_cells),
+                    entry["instruction"],
+                )
+            )
+        return cls.from_external(
+            mcu,
+            cells=cells,
+            sources=sources,
+            main_key=main,
+            records=records,
+            symbols=symbols,
+            constants=constants,
+            case_sensitive_names=options["case_sensitive_names"],
+        )
 
     @classmethod
     def _load_expanded(cls, mcu, data, source, filename):

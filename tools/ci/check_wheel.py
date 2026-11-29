@@ -175,6 +175,34 @@ def cli(name, *args):
         result.check_returncode()
     return result.stdout
 
+
+def cli_py(*args):
+    return subprocess.run(
+        [sys.executable, "-X", "utf8", "-I", *args],
+        text=True, encoding="utf-8", capture_output=True, timeout=60,
+    )
+
+
+skill_path_res = cli_py("-m", "rpkbin", "skill", "path")
+assert skill_path_res.returncode == 0, (skill_path_res.stdout, skill_path_res.stderr)
+skill_dir = Path(skill_path_res.stdout.strip()).resolve()
+assert skill_dir.is_relative_to(prefix), skill_dir
+assert (skill_dir / "SKILL.md").is_file(), skill_dir
+for skill_ref in ("references/flow.md", "references/wave.md", "references/isasim.md"):
+    assert (skill_dir / skill_ref).is_file(), skill_dir / skill_ref
+
+tmp_skill = Path("installed_skill") / "rpkbin"
+install_first = cli_py("-m", "rpkbin", "skill", "install", "--dest", str(tmp_skill))
+assert install_first.returncode == 0, (install_first.stdout, install_first.stderr)
+assert (tmp_skill / "SKILL.md").is_file()
+assert (tmp_skill / "references" / "wave.md").is_file()
+install_second = cli_py("-m", "rpkbin", "skill", "install", "--dest", str(tmp_skill))
+assert install_second.returncode != 0
+install_force = cli_py("-m", "rpkbin", "skill", "install", "--dest", str(tmp_skill), "--force")
+assert install_force.returncode == 0, (install_force.stdout, install_force.stderr)
+assert (tmp_skill / "SKILL.md").is_file()
+assert (tmp_skill / "references" / "flow.md").is_file()
+
 assert "rpk-wave" in cli("rpk-wave", "--help")
 assert "rpk-calc" in cli("rpk-calc", "--help")
 assert "rpk-isasim" in cli("rpk-isasim", "--help")

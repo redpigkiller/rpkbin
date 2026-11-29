@@ -4,8 +4,9 @@ Local loopback HTTP visual debugger layered on `rpkbin.isasim`, featuring revers
 
 ## Public API (`rpkbin.app.isasim_gui`)
 
-- `DebugSession(mcu_path: str | Path, asm_path: str | Path, script_path: str | Path | None = None, max_history: int = 200, *, call_mnemonics: Iterable[str] = (), return_mnemonics: Iterable[str] = ())`
+- `DebugSession(mcu_path: str | Path, asm_path: str | Path, script_path: str | Path | None = None, max_history: int = 200, *, call_mnemonics: Iterable[str] = (), return_mnemonics: Iterable[str] = (), include_paths: Iterable[str | Path] = (), defines: dict[str, int] | None = None, endian: str | None = None, case_sensitive_names: bool = True)`
   - Methods: `step_in()`, `step_over(max_steps=10000)`, `step_out(max_steps=10000)`, `step_back()`, `continue_run(max_steps=50000)`, `run_to_cursor(file, line, max_steps=50000)`, `toggle_breakpoint(file, line, condition=None)`, `clear_breakpoints()`, `add_watchpoint(target, kind='w', condition=None)`, `remove_watchpoint(watchpoint_id)`, `clear_watchpoints()`, `poke(target, value)`, `reset()`, `reload()`, `set_pc(file, line)`, `set_memory_view(...)`, `get_state(...)`, `view_state(...)`, `kind_of(pc)`.
+  - Passing assembly options (`include_paths`, `defines`, `endian`, `case_sensitive_names=False`) on `.isa.json` bundles raises `UsageError`; `reload()` preserves them on `.asm` inputs.
 - `create_server(session: DebugSession, *, host: str = '127.0.0.1', port: int = 8000) -> DebuggerHTTPServer`
 - `relocate_breakpoints(old_lines: list[str], new_lines: list[str], breakpoints: dict[int, str | None]) -> dict[int, str | None]`
 
@@ -14,11 +15,12 @@ Local loopback HTTP visual debugger layered on `rpkbin.isasim`, featuring revers
 ```bash
 rpk-isasim-gui mcu.py prog.asm -p 8000 --open
 rpk-isasim-gui mcu.py prog.asm --script setup.py --no-browser
+rpk-isasim-gui mcu.py prog.asm -I inc -D FLAG=1 --endian little --case-insensitive
 rpk-isasim-gui mcu.py prog.asm --call-mnemonics "CALL,JAL" --return-mnemonics "RET"
 rpk-isasim-gui --version
 ```
 
-Note: `--host` only accepts `127.0.0.1` or `localhost` (loopback security).
+Note: `--host` only accepts `127.0.0.1` or `localhost` (loopback security). `-I`, `-D`, `--endian`, and `--case-insensitive` require `.asm` input and exit with code 2 on `.isa.json` bundles.
 
 ## Gotchas
 

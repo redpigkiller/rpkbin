@@ -9,6 +9,7 @@ import webbrowser
 
 from rpkbin import __version__
 from rpkbin.isasim import IsaSimError
+from rpkbin.isasim.cli import _assembly_arguments, _assembly_options
 
 from .session import DebugSession
 from .server import create_server
@@ -69,6 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Comma-separated call mnemonics for models without instruction kinds")
     parser.add_argument("--return-mnemonics", type=_mnemonics, default=(),
                         help="Comma-separated return mnemonics for models without instruction kinds")
+    _assembly_arguments(parser)
     return parser
 
 
@@ -83,6 +85,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--max-history must be non-negative")
     if {word.casefold() for word in args.call_mnemonics} & {word.casefold() for word in args.return_mnemonics}:
         parser.error("Call and return mnemonic lists must be disjoint")
+    is_bundle = args.program.lower().endswith(".isa.json")
+    if is_bundle:
+        if args.include_dir or args.D or args.endian is not None or args.case_insensitive:
+            parser.error("-I, -D, --endian and --case-insensitive require ASM input")
+        asm_options = {}
+    else:
+        asm_options = _assembly_options(args, parser)
 
     bind_host = "127.0.0.1" if args.host == "localhost" else args.host
     try:
@@ -93,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
             max_history=args.max_history,
             call_mnemonics=args.call_mnemonics,
             return_mnemonics=args.return_mnemonics,
+            **asm_options,
         )
         server = create_server(session, host=bind_host, port=args.port)
     except (IsaSimError, OSError, SyntaxError, ImportError, ValueError) as error:

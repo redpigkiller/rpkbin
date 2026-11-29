@@ -30,6 +30,8 @@ Key flags & env vars: `--archive-dir` (`RPK_WAVE_ARCHIVE_DIR`), `--temp-dir` (`R
 - Non-loopback `--host` binds are rejected for untrusted network exposure; use `127.0.0.1` (default) or `localhost` + SSH tunnel for remote access.
 - Deleting archives in Web GUI uses modal confirmation; `Ctrl+F` scopes to log search only when focus is inside the log area (`/` works anywhere outside inputs).
 - On network filesystems (NFS), `stage_on_network_fs=True` avoids SQLite WAL corruption by staging in `--temp-dir` and moving atomically on close.
+- No automatic `__auto__` fallback chart is synthesized when `Flow.views` is empty (`chart_meta()` returns `views=[]`). Per-view diagnostics expose `invalid`, `overflow`, `malformed`, `dropped`, and `signal_limit`, surfaced in the Charts warning banner even with `defaults=[]`.
+- CLI exit codes: `0` (pass), `1` (headless failure/timeout or incomplete source), `2` (CLI syntax/startup/archive/source I/O error), `3` (`logs`/`reanalyze` complete `FAIL`), `130` (`SIGINT`/`SIGTERM`).
 
 ## Recipes
 

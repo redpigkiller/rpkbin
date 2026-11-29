@@ -116,23 +116,18 @@ def test_chart_rollback_and_pinned_watermark(tmp_path):
         store.close()
 
 
-def test_fallback_is_recent_parser_scalars_only(tmp_path):
+def test_no_declared_views_returns_empty_views_without_auto_fallback(tmp_path):
     store = make_archive(tmp_path)
     try:
         assert append(store, [dict(snr=i, evm=-i, ignored=[i]) for i in range(120)])
         store.flush()
         meta = store.chart_meta("job", "attempt")
-        assert meta["views"][0]["id"] == "__auto__"
-        one = store.chart_series("job", "attempt", view_id="__auto__", limit=1)
-        assert [item["id"] for item in one["series"]] == ["evm"]
-        two = store.chart_series("job", "attempt", view_id="__auto__", limit=1, cursor=one["next_cursor"])
-        assert two["complete"] and [item["id"] for item in two["series"]] == ["snr"]
-        result = store.chart_series("job", "attempt", view_id="__auto__", query="snr")
-        assert [item["id"] for item in result["series"]] == ["snr"]
-        data = store.chart_window("job", "attempt", view_id="__auto__", axis="seq",
-                                  series=["snr"], lo=0, hi=200)
-        assert len(data["points"]) == 100
-        assert data["points"][0]["log_seq"] == 21
+        assert meta["views"] == []
+        assert meta["diagnostics"] == ["No declared views"]
+        with pytest.raises(ValueError, match="Chart view not found"):
+            store.chart_series("job", "attempt", view_id="__auto__")
+        with pytest.raises(ValueError, match="Chart view not found"):
+            store.chart_window("job", "attempt", view_id="__auto__", axis="seq", series=["snr"], lo=0, hi=200)
     finally:
         store.close()
 
@@ -256,8 +251,7 @@ def test_auto_histogram_counts_each_pinned_value_once_across_phases(tmp_path, mo
         store.close()
 
 
-def test_chart_projection_and_fallback_batch_record_lookups_and_hex_bin_find(tmp_path, monkeypatch):
-    parser = Parser("sim", lambda ctx, line: None)
+def test_chart_projection_batch_record_lookups_and_hex_bin_find(tmp_path):
     signed_rtl = ViewSpec.waveform(
         "rtl", source={"stage": "parser", "producer": "sim"}, axis={"field": "tick"},
         series={
@@ -302,34 +296,6 @@ def test_chart_projection_and_fallback_batch_record_lookups_and_hex_bin_find(tmp
                 store.chart_find("job", "attempt", view_id="rtl", series_id="bus", op="eq", value=bad)
     finally:
         store.close()
-
-    # Fallback auto-chart also batches record sequence checks into a single IN query.
-    auto_flow = Flow("auto", parsers=[parser])
-    auto_store = RunArchive(tmp_path / "auto.sqlite3", create=True)
-    auto_store.save_attempt(dict(id="job", attempt_id="attempt", attempt_number=1,
-                                 flow=FlowSession(auto_flow)._snapshot()), flush=True)
-    try:
-        assert append(auto_store, [dict(v=i) for i in range(1, 40)])
-        auto_store.flush()
-        traced = []
-        original_reader = auto_store._reader
-
-        @contextmanager
-        def traced_reader():
-            with original_reader() as conn:
-                conn.set_trace_callback(traced.append)
-                try:
-                    yield conn
-                finally:
-                    conn.set_trace_callback(None)
-
-        monkeypatch.setattr(auto_store, "_reader", traced_reader)
-        meta = auto_store.chart_meta("job", "attempt")
-        assert meta["views"][0]["id"] == "__auto__"
-        rec_checks = [sql for sql in traced if "SELECT seq FROM records" in sql]
-        assert len(rec_checks) == 1
-    finally:
-        auto_store.close()
 
 
 def test_four_state_projection_slice_find_and_wide_lane_window(tmp_path):
@@ -417,3 +383,113 @@ def test_four_state_projection_slice_find_and_wide_lane_window(tmp_path):
         assert "b10xz " in vcd_text
     finally:
         store.close()
+
+
+def test_long_dynamic_metadata_max_signals_overflow_malformed_and_state_values(tmp_path):
+    from rpkbin.wave._archive_format import SCHEMA_VERSION
+
+    assert SCHEMA_VERSION == 4
+    rtl = ViewSpec.waveform(
+        "rtl",
+        source={"stage": "parser", "producer": "sim"},
+        axis={"field": "tick"},
+        series={
+            "mode": "long",
+            "id_field": "sig",
+            "path_field": "path",
+            "value_field": "val",
+            "value_type": "bus",
+            "bits": 8,
+            "radix": "hex",
+            "type_field": "t",
+            "bits_field": "w",
+            "frac_bits_field": "fb",
+            "signed_field": "s",
+            "radix_field": "r",
+            "unit_field": "u",
+            "label_field": "lbl",
+            "max_signals": 4,
+            "overrides": [{"id": "ov_bus", "type": "bit", "label": "OV"}],
+        },
+    )
+    store = make_archive(tmp_path, rtl)
+    try:
+        # Batch 1: valid dynamic signals + malformed first observations + override precedence
+        batch1 = [
+            # State signal accepting <IDLE>, int, finite float; rejecting bool
+            dict(tick=1, sig="fsm", val="<IDLE>", t="state", lbl="FSM <0>", u="state"),
+            dict(tick=2, sig="fsm", val=42),
+            dict(tick=3, sig="fsm", val=1.5),
+            dict(tick=4, sig="fsm", val=True),
+            # Bus -> signed_bus inherits bits=8, radix=hex, frac_bits=0, does NOT inherit signed=False
+            dict(tick=5, sig="sbus", val=-3, t="signed_bus"),
+            # Override takes precedence over dynamic row_meta
+            dict(tick=6, sig="ov_bus", val=1, t="bus", w=16, lbl="Ignored"),
+            # Malformed first observations (must NOT create chart_series or consume max_signals!)
+            dict(tick=7, sig="bad_bit", val=1, t="bit", w=4),
+            dict(tick=8, sig="bad_lbl", val=1, t="bit", lbl=""),
+            dict(tick=9, sig=None, val=1),
+            # 4th valid signal fills max_signals=4
+            dict(tick=10, sig="sig4", val=0xAB),
+            # 5th valid signal overflows max_signals=4
+            dict(tick=11, sig="sig5", val=0xCD),
+        ]
+        assert append(store, batch1, start=1)
+        store.flush()
+
+        # Batch 2: subsequent observations across batches keep locked definition & flag contradictions
+        batch2 = [
+            # Contradictions on fsm (state)
+            dict(tick=12, sig="fsm", val="RUN", t="bit"),
+            dict(tick=13, sig="fsm", val="RUN", w=8),
+            dict(tick=14, sig="fsm", val="RUN", lbl="WRONG"),
+            dict(tick=15, sig="fsm", val="RUN", u="ms"),
+            # Contradictions on sbus (signed_bus, bits=8, signed=True): 1 vs True / 0 vs False
+            dict(tick=16, sig="sbus", val=5, s=1),
+            dict(tick=17, sig="sbus", val=5, w=True),
+            dict(tick=18, sig="sbus", val=5, r="bin"),
+            # Matching metadata on sbus does not flag invalid
+            dict(tick=19, sig="sbus", val=-1, t="signed_bus", w=8, s=True, r="hex", fb=0, lbl="sbus", u=""),
+            # Another overflow sample
+            dict(tick=20, sig="sig6", val=0xEF),
+        ]
+        assert append(store, batch2, start=12)
+        store.flush()
+
+        meta = store.chart_meta("job", "attempt")
+        vmeta = meta["views"][0]
+        assert vmeta["series_count"] == 4
+        assert vmeta["diagnostics"] == {
+            "invalid": 8,  # 1 bool on fsm + 4 contradictions on fsm + 3 contradictions on sbus
+            "overflow": 2,  # sig5, sig6
+            "malformed": 3,  # bad_bit, bad_lbl, sig=None
+            "dropped": 5,
+            "signal_limit": 4,
+        }
+
+        catalog = {item["id"]: item for item in store.chart_series("job", "attempt", view_id="rtl")["series"]}
+        assert set(catalog) == {"fsm", "sbus", "ov_bus", "sig4"}
+        assert catalog["fsm"]["type"] == "state"
+        assert catalog["fsm"]["label"] == "FSM <0>"
+        assert catalog["fsm"]["unit"] == "state"
+        assert catalog["sbus"]["type"] == "signed_bus"
+        assert catalog["sbus"]["signed"] is True and catalog["sbus"]["bits"] == 8
+        assert catalog["ov_bus"]["type"] == "bit" and catalog["ov_bus"]["label"] == "OV"
+
+        fsm_win = store.chart_window("job", "attempt", view_id="rtl", series=["fsm"], lo=0, hi=25)
+        assert [pt["value"] for pt in fsm_win["points"][:4]] == ["<IDLE>", "42", "1.5", None]
+    finally:
+        store.close()
+
+
+def test_typed_value_state_rejects_nan_and_inf():
+    from rpkbin.wave._chart_projection import _typed_value
+
+    defn = {"type": "state"}
+    assert _typed_value(0, defn) == (None, "0")
+    assert _typed_value(-12, defn) == (None, "-12")
+    assert _typed_value(2.5, defn) == (None, "2.5")
+    assert _typed_value("<script>", defn) == (None, "<script>")
+    for bad in (True, False, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            _typed_value(bad, defn)

@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from rpkbin.flow._views import _number, _read_view_payload, _text
 
 from ._archive_format import _json
-from ._chart_projection import _chart_number, _evidence_seq, _path_key, _typed_value
+from ._chart_projection import _MALFORMED_PREFIX, _MAX_SIGNALS, _chart_number, _path_key, _typed_value
 
 _SLOTS = threading.BoundedSemaphore(2)
 _SECONDS = .15
@@ -288,53 +288,6 @@ class _ArchiveChartQueries:
             _SLOTS.release()
 
     @staticmethod
-    def _chart_fallback(conn, attempt_id, parsers, as_of):
-        for parser in parsers:
-            rows = conn.execute(
-                "SELECT seq,substr(data_json,1,4097),substr(evidence_json,1,8193) "
-                "FROM flow_records WHERE attempt_id=? AND stage='parser' AND producer=? "
-                "AND kind='record' AND seq<=? ORDER BY seq DESC LIMIT 100",
-                (attempt_id, parser, as_of),
-            ).fetchall()
-            if rows:
-                break
-        else:
-            return None, [], []
-        parsed = []
-        for seq, raw, evidence in reversed(rows):
-            data = json.loads(raw) if len(raw) <= 4096 else {}
-            ref = _evidence_seq(json.loads(evidence)) if evidence and len(evidence) <= 8192 else None
-            parsed.append((seq, data, ref))
-        wanted = sorted({ref for _, _, ref in parsed if ref is not None})
-        existing = set()
-        for start in range(0, len(wanted), 500):  # at most 100 refs; chunked for the variable limit
-            chunk = wanted[start:start + 500]
-            existing.update(row[0] for row in conn.execute(
-                "SELECT seq FROM records WHERE attempt_id=? AND seq IN (%s)" % ",".join("?" * len(chunk)),
-                (attempt_id, *chunk)))
-        items, fields = [], set()
-        for seq, data, ref in parsed:
-            if ref is not None and ref not in existing:
-                ref = None
-            values = {}
-            for key, value in data.items():
-                if _chart_number(value) is not None:
-                    try:
-                        values[_text(key)] = value
-                    except ValueError:
-                        continue
-            fields.update(values)
-            items.append((seq, ref, values))
-        ids = sorted(fields)[:4]
-        if not ids:
-            return None, [], []
-        defs = [dict(id=key, label=key, unit="", type="number", path=[key]) for key in ids]
-        view = dict(id="__auto__", title="Recent parser scalars", kind="xy_line",
-                    source=dict(stage="parser", producer=parser), axis=dict(field=None, fallback=["seq"]),
-                    series=dict(mode="wide", defaults=ids), options=dict(thresholds=[]))
-        return view, defs, items
-
-    @staticmethod
     def _watermark(requested, head):
         if requested is None:
             return head
@@ -342,30 +295,22 @@ class _ArchiveChartQueries:
             raise ValueError("Chart watermark has not been committed")
         return requested
 
-    def _chart_view(self, conn, config, attempt_id, view_id, as_of):
-        payload, parsers = config
+    @staticmethod
+    def _chart_view(config, view_id):
+        payload, _parsers = config
         items = payload["items"] if payload else []
-        if view_id == "__auto__" and not items:
-            view, defs, rows = self._chart_fallback(conn, attempt_id, parsers, as_of)
-            if view is not None:
-                return view, "auto", defs, rows
         for view in items:
             if view["id"] == view_id:
-                return view, payload["digest"], [], []
+                return view, payload["digest"]
         raise ValueError("Chart view not found")
 
     def chart_meta(self, job_id, attempt_id):
         with self._chart_reader(job_id, attempt_id) as (conn, config, head, health, _):
-            payload, parsers = config
+            payload, _parsers = config
             views = payload["items"] if payload else []
             diagnostics = []
             if not views:
-                view, defs, rows = self._chart_fallback(conn, attempt_id, parsers, head)
-                if view:
-                    views = [dict(view, series_count=len(defs), domains={"seq": [rows[0][0], rows[-1][0]]},
-                                  axes=["seq"], default_axis="seq")]
-                else:
-                    diagnostics.append("No declared views or recent numeric Parser records")
+                diagnostics.append("No declared views")
             else:
                 for view in views:
                     count, slo, shi, lo, hi, elo, ehi, invalid = conn.execute(
@@ -374,8 +319,22 @@ class _ArchiveChartQueries:
                         "FROM chart_series WHERE attempt_id=? AND view_id=?",
                         (attempt_id, view["id"]),
                     ).fetchone()
-                    dropped = conn.execute("SELECT count FROM chart_overflow WHERE attempt_id=? AND view_id=?",
-                                           (attempt_id, view["id"])).fetchone()
+                    overflow_row = conn.execute(
+                        "SELECT count FROM chart_overflow WHERE attempt_id=? AND view_id=?",
+                        (attempt_id, view["id"]),
+                    ).fetchone()
+                    malformed_row = conn.execute(
+                        "SELECT count FROM chart_overflow WHERE attempt_id=? AND view_id=?",
+                        (attempt_id, _MALFORMED_PREFIX + view["id"]),
+                    ).fetchone()
+                    overflow = overflow_row[0] if overflow_row else 0
+                    malformed = malformed_row[0] if malformed_row else 0
+                    series_spec = view["series"]
+                    signal_limit = (
+                        series_spec.get("max_signals", _MAX_SIGNALS)
+                        if series_spec["mode"] == "long"
+                        else len(series_spec["items"])
+                    )
                     domains = {axis: [start, end] for axis, start, end in
                                (("time", lo, hi), ("elapsed", elo, ehi), ("seq", slo, shi)) if start is not None}
                     if view["kind"] == "scatter":
@@ -383,8 +342,15 @@ class _ArchiveChartQueries:
                     preferred = ["seq"] if view["axis"]["field"] is None else ["time", *view["axis"]["fallback"]]
                     axes = list(domains)
                     default = next((mode for mode in preferred if mode in domains), axes[0] if axes else None)
+                    view_diagnostics = dict(
+                        invalid=invalid or 0,
+                        overflow=overflow,
+                        malformed=malformed,
+                        dropped=overflow + malformed,
+                        signal_limit=signal_limit,
+                    )
                     view.update(series_count=count, domains=domains, axes=axes, default_axis=default,
-                                diagnostics=dict(invalid=invalid or 0, dropped=dropped[0] if dropped else 0))
+                                diagnostics=view_diagnostics)
             return dict(views=views, digest=payload["digest"] if payload else None,
                         spec_version=1, as_of_seq=head, diagnostics=diagnostics, health=health)
 
@@ -399,35 +365,24 @@ class _ArchiveChartQueries:
         path = _path_key([_text(part, 512) for part in prefix])
         with self._chart_reader(job_id, attempt_id) as (conn, config, head, health, deadline):
             mark = self._watermark(as_of_seq, head)
-            view, digest, defs, _ = self._chart_view(conn, config, attempt_id, view_id, mark)
+            view, digest = self._chart_view(config, view_id)
             if ids is not None:
                 if (not isinstance(ids, list) or len(ids) > min(limit, 64)
                         or prefix or query or cursor is not None):
                     raise ValueError("Invalid exact chart series lookup")
                 ids = list(dict.fromkeys(_text(sid, 512) for sid in ids))
-                if defs:
-                    items = [item for item in defs if item["id"] in ids]
-                else:
-                    items = []
-                    for sid in ids:
-                        row = conn.execute(
-                            "SELECT path,definition,first_seq FROM chart_series WHERE attempt_id=? "
-                            "AND view_id=? AND series_id=? AND first_seq<=?",
-                            (attempt_id, view_id, sid, mark),
-                        ).fetchone()
-                        if row is not None:
-                            items.append(dict(json.loads(row[1]), path=json.loads(row[0]), first_seq=row[2]))
+                items = []
+                for sid in ids:
+                    row = conn.execute(
+                        "SELECT path,definition,first_seq FROM chart_series WHERE attempt_id=? "
+                        "AND view_id=? AND series_id=? AND first_seq<=?",
+                        (attempt_id, view_id, sid, mark),
+                    ).fetchone()
+                    if row is not None:
+                        items.append(dict(json.loads(row[1]), path=json.loads(row[0]), first_seq=row[2]))
                 return dict(series=items, complete=True, next_cursor=None, as_of_seq=mark, health=health)
             identity = _scope(self.run_id, attempt_id, digest, view_id, mark, prefix, query)
             start = _resume(cursor, identity)
-            if defs:
-                matches = [item for item in defs if (not prefix or item["path"][:len(prefix)] == prefix)
-                           and query in item["id"].casefold()]
-                offset = _nonnegative(start) if start is not None else 0
-                end = offset + limit
-                return dict(series=matches[offset:end], complete=end >= len(matches),
-                            next_cursor=_token(identity, end) if end < len(matches) else None,
-                            as_of_seq=mark, health=health)
             where, params = [], [attempt_id, view["id"]]
             if prefix:
                 where.append(" AND path_key>=? AND path_key<?")
@@ -461,18 +416,15 @@ class _ArchiveChartQueries:
                         next_cursor=None if done else _token(identity, last))
 
     @staticmethod
-    def _definitions(conn, attempt_id, view, ids, defs, mark):
-        if defs:
-            by_id = {item["id"]: item for item in defs}
-        else:
-            by_id = {}
-            for series_id in ids:
-                row = conn.execute(
-                    "SELECT definition FROM chart_series WHERE attempt_id=? AND view_id=? "
-                    "AND series_id=? AND first_seq<=?", (attempt_id, view["id"], series_id, mark),
-                ).fetchone()
-                if row:
-                    by_id[series_id] = json.loads(row[0])
+    def _definitions(conn, attempt_id, view, ids, mark):
+        by_id = {}
+        for series_id in ids:
+            row = conn.execute(
+                "SELECT definition FROM chart_series WHERE attempt_id=? AND view_id=? "
+                "AND series_id=? AND first_seq<=?", (attempt_id, view["id"], series_id, mark),
+            ).fetchone()
+            if row:
+                by_id[series_id] = json.loads(row[0])
         if any(series_id not in by_id for series_id in ids):
             raise ValueError("Chart series not found at this watermark")
         return [by_id[series_id] for series_id in ids]
@@ -495,10 +447,10 @@ class _ArchiveChartQueries:
                                     conn, config, head, health, deadline
                                 ):
             mark = self._watermark(as_of_seq, head)
-            view, digest, defs, auto = self._chart_view(conn, config, attempt_id, view_id, mark)
-            definitions = self._definitions(conn, attempt_id, view, ids, defs, mark)
+            view, digest = self._chart_view(config, view_id)
+            definitions = self._definitions(conn, attempt_id, view, ids, mark)
             kind = view["kind"]
-            if (auto or kind == "scatter") and axis != "seq":
+            if kind == "scatter" and axis != "seq":
                 raise ValueError("This view uses a publication sequence window")
             if kind == "histogram" and len(ids) != 1:
                 raise ValueError("Select a single Histogram series")
@@ -524,13 +476,9 @@ class _ArchiveChartQueries:
             resume_key = tuple(state) if state is not None else None
 
             def events(lane, sid):
-                if auto:
-                    source = ((seq, seq, ref, values.get(sid), None) for seq, ref, values in auto
-                              if lo <= seq and (seq < hi or inclusive and seq == hi))
-                else:
-                    source = _select(conn, (attempt_id, view_id, sid), axis, lo=lo, hi=hi,
-                                     inclusive=inclusive, after=state[:2] if state else None,
-                                     scatter=kind == "scatter")
+                source = _select(conn, (attempt_id, view_id, sid), axis, lo=lo, hi=hi,
+                                 inclusive=inclusive, after=state[:2] if state else None,
+                                 scatter=kind == "scatter")
                 for row in source:
                     position = (row[0], row[1], lane)
                     if resume_key is None or position > resume_key:
@@ -664,10 +612,10 @@ class _ArchiveChartQueries:
         reverse = direction == "backward"
         with self._chart_reader(job_id, attempt_id) as (conn, config, head, health, deadline):
             mark = self._watermark(as_of_seq, head)
-            view, digest, defs, _ = self._chart_view(conn, config, attempt_id, view_id, mark)
+            view, digest = self._chart_view(config, view_id)
             if view["kind"] != "waveform":
                 raise ValueError("Chart find requires a waveform")
-            definition, = self._definitions(conn, attempt_id, view, [series_id], defs, mark)
+            definition, = self._definitions(conn, attempt_id, view, [series_id], mark)
             width = definition.get("bits", 0)
             shift, mask = 0, None
             if bit_slice is not None:
@@ -785,33 +733,27 @@ class _ArchiveChartQueries:
             conn, config, head, _health, _deadline
         ):
             mark = self._watermark(as_of_seq, head)
-            view, _digest, defs, auto = self._chart_view(conn, config, attempt_id, view_id, mark)
-            if auto or view["kind"] not in ("waveform", "xy_line"):
+            view, _digest = self._chart_view(config, view_id)
+            if view["kind"] not in ("waveform", "xy_line"):
                 raise ValueError("VCD export requires a waveform or time-series view")
             if series_req is None:
-                if defs:
-                    series_req = [item["id"] for item in defs[:64]]
-                else:
-                    series_req = [
-                        row[0] for row in conn.execute(
-                            "SELECT series_id FROM chart_series WHERE attempt_id=? AND view_id=? "
-                            "AND first_seq<=? ORDER BY path_key,series_id LIMIT 64",
-                            (attempt_id, view["id"], mark),
-                        )
-                    ]
+                series_req = [
+                    row[0] for row in conn.execute(
+                        "SELECT series_id FROM chart_series WHERE attempt_id=? AND view_id=? "
+                        "AND first_seq<=? ORDER BY path_key,series_id LIMIT 64",
+                        (attempt_id, view["id"], mark),
+                    )
+                ]
             if not series_req:
                 raise ValueError("No signals available to export")
-            definitions = self._definitions(conn, attempt_id, view, series_req, defs, mark)
+            definitions = self._definitions(conn, attempt_id, view, series_req, mark)
             paths = {}
-            if defs:
-                paths = {d["id"]: list(d.get("path") or [d.get("label", d["id"])]) for d in definitions}
-            else:
-                for sid in series_req:
-                    row = conn.execute(
-                        "SELECT path FROM chart_series WHERE attempt_id=? AND view_id=? AND series_id=?",
-                        (attempt_id, view["id"], sid),
-                    ).fetchone()
-                    paths[sid] = json.loads(row[0]) if row else [sid]
+            for sid in series_req:
+                row = conn.execute(
+                    "SELECT path FROM chart_series WHERE attempt_id=? AND view_id=? AND series_id=?",
+                    (attempt_id, view["id"], sid),
+                ).fetchone()
+                paths[sid] = json.loads(row[0]) if row else [sid]
 
             def vcd_code(index):
                 digits = []

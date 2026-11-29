@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 
-from rpkbin.flow._views import _number, _text
+from rpkbin.flow._views import _number, _text, _typed
 
 from ._archive_format import _json
 
@@ -40,6 +41,10 @@ CREATE TABLE chart_overflow(
 _MAX_SIGNALS = 4096
 _SEQ_CHUNK = 500  # stays below SQLite's historical 999 bound-variable limit
 _MISSING = object()
+_MALFORMED_PREFIX = "\x00malformed:"
+_LONG_META_FIELDS = ("type", "bits", "frac_bits", "signed", "radix", "unit", "label")
+_BUS_TYPES = ("bus", "signed_bus", "fxp")
+_BUS_KEYS = ("bits", "frac_bits", "signed", "radix")
 
 
 def _path_key(parts):
@@ -150,6 +155,8 @@ def _typed_value(value, definition):
     if kind == "number":
         return _number(value), None
     if kind == "state":
+        if type(value) is int or (type(value) is float and math.isfinite(value)):
+            value = str(value)
         return None, _text(value, empty=True)
     if kind == "bit":
         if type(value) is int and value in (0, 1):
@@ -182,11 +189,59 @@ def _long_sample(series, overrides, data):
         raise ValueError("Invalid signal path")
     else:
         path = [_text(part) for part in path]
-    definition = overrides.get(series_id)
-    if definition is None:
-        definition = {key: series[key] for key in ("bits", "signed", "radix", "frac_bits") if key in series}
-        definition.update(type=series["value_type"], id=series_id, label=path[-1], unit="")
-    return definition, path, value
+    override = overrides.get(series_id)
+    row_meta = {}
+    if override is None:
+        for key in _LONG_META_FIELDS:
+            field_name = series.get(f"{key}_field")
+            if field_name is not None and field_name in data and data[field_name] is not None:
+                row_meta[key] = data[field_name]
+    return series_id, override, row_meta, path, value
+
+
+def _resolve_long_definition(series, view, series_id, path, row_meta):
+    resolved_type = row_meta.get("type", series["value_type"])
+    typed_input = {"type": resolved_type}
+    if resolved_type in _BUS_TYPES:
+        for key in ("bits", "frac_bits", "radix"):
+            if key in series:
+                typed_input[key] = series[key]
+        if resolved_type == series["value_type"] and "signed" in series:
+            typed_input["signed"] = series["signed"]
+    for key in _BUS_KEYS:
+        if key in row_meta:
+            typed_input[key] = row_meta[key]
+    typed = _typed(typed_input, series["value_type"], view["options"].get("radix", "hex"))
+    label = _text(row_meta.get("label", path[-1]), 512)
+    unit = _text(row_meta.get("unit", ""), empty=True)
+    return dict(id=series_id, label=label, unit=unit, **typed)
+
+
+def _long_meta_contradicts(row_meta, stored_definition):
+    if "type" in row_meta and row_meta["type"] != stored_definition["type"]:
+        return True
+    if "label" in row_meta:
+        try:
+            if _text(row_meta["label"], 512) != stored_definition["label"]:
+                return True
+        except (ValueError, TypeError, UnicodeError):
+            return True
+    if "unit" in row_meta:
+        try:
+            if _text(row_meta["unit"], empty=True) != stored_definition["unit"]:
+                return True
+        except (ValueError, TypeError, UnicodeError):
+            return True
+    if any(key in row_meta for key in _BUS_KEYS):
+        if stored_definition["type"] not in _BUS_TYPES:
+            return True
+        for key in _BUS_KEYS:
+            if key in row_meta:
+                expected = stored_definition[key]
+                actual = row_meta[key]
+                if type(actual) is not type(expected) or actual != expected:
+                    return True
+    return False
 
 
 def _bounds(low, high, value):
@@ -207,7 +262,7 @@ def _project_charts(conn, attempt_id, publications):
         source, series = view["source"], view["series"]
         key = source["stage"], source["producer"], source.get("report_name", "")
         grouped.setdefault(key, []).append((view, {item["id"]: item for item in series.get("overrides", [])}))
-    catalog, limits, overflow, samples = {}, {}, {}, []
+    catalog, limits, overflow, malformed, samples = {}, {}, {}, {}, []
     sample_bytes = 0
 
     def route(pub):
@@ -250,49 +305,67 @@ def _project_charts(conn, attempt_id, publications):
             if series["mode"] == "long":
                 try:
                     items = [_long_sample(series, overrides, data)]
-                except (ValueError, UnicodeError):
-                    overflow[view_id] = overflow.get(view_id, 0) + 1
+                except (ValueError, TypeError, UnicodeError):
+                    malformed[view_id] = malformed.get(view_id, 0) + 1
                     continue
+                max_signals = series.get("max_signals", _MAX_SIGNALS)
             else:
-                items = ((item, [item["id"]], data.get(item["field"], _MISSING)) for item in series["items"])
-            for definition, path, value in items:
+                items = ((item["id"], item, {}, [item["id"]], data.get(item["field"], _MISSING))
+                         for item in series["items"])
+                max_signals = _MAX_SIGNALS
+            for series_id, preset_def, row_meta, path, value in items:
                 if value is _MISSING and view["kind"] == "waveform":
                     continue
-                series_id = definition["id"]
                 key = attempt_id, view_id, series_id
+                is_new = False
                 if key not in catalog:
                     row = conn.execute(
-                        "SELECT path,first_seq,last_seq,x_lo,x_hi,elapsed_lo,elapsed_hi,invalid "
+                        "SELECT path,definition,first_seq,last_seq,x_lo,x_hi,elapsed_lo,elapsed_hi,invalid "
                         "FROM chart_series WHERE attempt_id=? AND view_id=? AND series_id=?", key,
                     ).fetchone()
                     if row is None:
+                        if preset_def is not None:
+                            definition = preset_def
+                        else:
+                            try:
+                                definition = _resolve_long_definition(series, view, series_id, path, row_meta)
+                            except (ValueError, TypeError, UnicodeError):
+                                malformed[view_id] = malformed.get(view_id, 0) + 1
+                                continue
                         if view_id not in limits:
                             limits[view_id] = conn.execute(
                                 "SELECT count(*) FROM chart_series WHERE attempt_id=? AND view_id=?",
                                 key[:2],
                             ).fetchone()[0]
-                        if limits[view_id] >= _MAX_SIGNALS:
+                        if limits[view_id] >= max_signals:
                             overflow[view_id] = overflow.get(view_id, 0) + 1
                             continue
                         limits[view_id] += 1
+                        is_new = True
                         raw_path = _json(path)
-                        row = raw_path, seq, seq, None, None, None, None, 0
+                        state = [raw_path, definition, seq, seq, None, None, None, None, 0]
                         conn.execute("INSERT INTO chart_series VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                                     (*key, _path_key(path), raw_path, _json(definition), *row[1:]))
-                    catalog[key] = list(row)
+                                     (*key, _path_key(path), raw_path, _json(definition), *state[2:]))
+                        catalog[key] = state
+                    else:
+                        catalog[key] = [row[0], json.loads(row[1]), *row[2:]]
                 state = catalog[key]
+                stored_definition = state[1]
                 invalid = x is None and view["axis"]["field"] is not None
-                if series["mode"] == "long" and json.loads(state[0]) != path:
-                    invalid = True
+                if series["mode"] == "long":
+                    if json.loads(state[0]) != path:
+                        invalid = True
+                    if not is_new and preset_def is None and row_meta and _long_meta_contradicts(row_meta, stored_definition):
+                        invalid = True
                 try:
-                    num, text = _typed_value(None if value is _MISSING else value, definition)
+                    num, text = _typed_value(None if value is _MISSING else value, stored_definition)
                 except (ValueError, UnicodeError):
                     num = text = None
                     invalid = True
-                state[2] = seq
-                state[3:5] = _bounds(*state[3:5], x)
-                state[5:7] = _bounds(*state[5:7], elapsed)
-                state[7] += invalid
+                state[3] = seq
+                state[4:6] = _bounds(*state[4:6], x)
+                state[6:8] = _bounds(*state[6:8], elapsed)
+                state[8] += invalid
                 samples.append((*key, seq, x, elapsed, log_seq, num, text))
                 sample_bytes += 128 + len(series_id) * 4 + (len(text) * 4 if text else 0)
                 if len(samples) >= 256:
@@ -302,11 +375,16 @@ def _project_charts(conn, attempt_id, publications):
     conn.executemany(
         "UPDATE chart_series SET last_seq=?,x_lo=?,x_hi=?,elapsed_lo=?,elapsed_hi=?,invalid=? "
         "WHERE attempt_id=? AND view_id=? AND series_id=?",
-        ((*state[2:], *key) for key, state in catalog.items()),
+        ((*state[3:], *key) for key, state in catalog.items()),
     )
-    conn.executemany(
-        "INSERT INTO chart_overflow VALUES(?,?,?) ON CONFLICT(attempt_id,view_id) "
-        "DO UPDATE SET count=count+excluded.count",
-        ((attempt_id, view_id, count) for view_id, count in overflow.items()),
-    )
+    overflow_rows = [
+        *((attempt_id, view_id, count) for view_id, count in overflow.items()),
+        *((attempt_id, _MALFORMED_PREFIX + view_id, count) for view_id, count in malformed.items()),
+    ]
+    if overflow_rows:
+        conn.executemany(
+            "INSERT INTO chart_overflow VALUES(?,?,?) ON CONFLICT(attempt_id,view_id) "
+            "DO UPDATE SET count=count+excluded.count",
+            overflow_rows,
+        )
     return sample_bytes
