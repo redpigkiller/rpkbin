@@ -10,8 +10,43 @@ from rpkbin import isasim as isa
 from rpkbin.app.isasim_gui.cli import build_parser, main as gui_cli_main
 from rpkbin.app.isasim_gui.session import DebugSession
 
-ROOT = Path(__file__).resolve().parents[2]
-DEMO_MCU = ROOT / "playground" / "isasim_demo" / "demo_mcu.py"
+def _write_word_mcu(path: Path) -> Path:
+    path.write_text(
+        """from rpkbin.isasim import MCU
+
+mcu = MCU("word_demo")
+mcu.space("prog", cell_bits=16, size=64, access="ro", reset_state="uninitialized", init=0, is_program=True)
+mcu.space("data", cell_bits=16, size=32, access="rw", reset_state="initialized", init=0)
+mcu.reg("pc", bits=6, reset=0, is_pc=True)
+mcu.reg("r0", bits=16, reset=0)
+mcu.reg("link", bits=6, reset=0)
+for pol in ("on_undefined_opcode", "on_out_of_range", "on_write_to_readonly", "on_uninitialized_read"):
+    getattr(mcu, pol)("stop")
+
+@mcu.instr("0001 0000 iiii iiii", syntax="LDI r0, {i}", cycles=1)
+def ldi(st, i):
+    st.reg["r0"] = i
+
+@mcu.instr("0101 0000 aaaaaaaa", syntax="ST r0, [{a}]", cycles=1)
+def st_mem(st, a):
+    st.mem["data"][a] = st.reg["r0"]
+
+@mcu.instr("1000 0000 0000 1001 0000 0000 aaaaaaaa", syntax="CALL {a}", cycles=1, kind="call")
+def call(st, a):
+    st.reg["link"] = st.next_pc
+    st.next_pc = a
+
+@mcu.instr("1001 0000 0000 0000", syntax="RET", cycles=1, kind="return")
+def ret(st):
+    st.next_pc = st.reg["link"]
+
+@mcu.instr("1111 1111 1111 1111", syntax="HLT", cycles=1)
+def hlt(st):
+    st.halt("done")
+""",
+        encoding="utf-8",
+    )
+    return path
 
 
 def _write_byte_mcu(path: Path) -> Path:
@@ -48,8 +83,9 @@ def hlt(st):
 
 
 def test_gui_session_with_external_bundle_and_same_line_promotion(tmp_path: Path):
-    mcu = isa.load_mcu(DEMO_MCU)
-    # Encodings from demo_mcu:
+    mcu_path = _write_word_mcu(tmp_path / "word_mcu.py")
+    mcu = isa.load_mcu(mcu_path)
+    # Encodings from word_mcu:
     # LDI r0, i -> 0x1000 | i
     # ST r0, [a] -> 0x5000 | a
     # CALL a -> (0x8009, a)
@@ -98,7 +134,7 @@ def test_gui_session_with_external_bundle_and_same_line_promotion(tmp_path: Path
     bundle = tmp_path / "prog.isa.json"
     image.save(bundle)
 
-    session = DebugSession(DEMO_MCU, bundle)
+    session = DebugSession(mcu_path, bundle)
     st = session.get_state()
     main_rows = st["files"]["main.c"]
     # Line 1 had data at 0x00 followed by 2-cell instruction at 0x01 -> promoted to instruction!
