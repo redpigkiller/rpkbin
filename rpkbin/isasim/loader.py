@@ -200,6 +200,7 @@ class _Loaders:
             memory[addr], initialized[addr] = value, True
         self._memory[space] = memory
         self._initialized[space] = initialized
+        self._invalidate_cow(space)
         self._images = [(name, cells) for name, cells in self._images if name != space]
         self._images.append((space, verified.cells))
         self._symbols = verified.symbols

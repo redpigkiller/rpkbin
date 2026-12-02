@@ -6,11 +6,12 @@
 
 ## 公開套件 API
 
-`from rpkbin.isasim import ...` 匯出以下 **31** 個名稱（`__all__`）：
+`from rpkbin.isasim import ...` 匯出以下 **32** 個名稱（`__all__`）：
 
 ```python
 from rpkbin.isasim import (
     MCU,
+    AssemblerDialect,
     Assembly,
     AssemblyError,
     DebugError,
@@ -67,6 +68,7 @@ mcu = load_mcu(path: str | os.PathLike[str])
 | :--- | :--- | :--- |
 | `aliases` | `Mapping[str, str]` | 依宣告順序排列的唯讀暫存器／欄位別名檢視。 |
 | `mem_aliases` | `Mapping[str, MemAliasInfo]` | 依宣告順序排列的唯讀記憶體別名檢視。 |
+| `assembler_dialect` | `AssemblerDialect` | 已宣告的 opt-in 組譯語法方言設定與預設值。 |
 
 ### 物件函式
 
@@ -77,7 +79,9 @@ mcu = load_mcu(path: str | os.PathLike[str])
 | `alias(name, target)` | 將 `name`（不可為 `_` 開頭）綁定至既有非 PC 暫存器或 `reg.field`。 |
 | `mem_alias(name, target, *, endian=None, bit_order=None)` | 宣告具名記憶體別名，對應至單一 cell、位元、位元切片或半開 cell 區間。 |
 | `irq_line(name)` | 宣告外部中斷線。 |
-| `instr(pattern, *, syntax, cycles, name=None, operands=None, overrides=None, kind=None)` | 裝飾器，註冊指令編碼與語意（`kind`：`None`、`"call"` 或 `"return"`）。 |
+| `dialect(dialect=None, **kwargs)` | 設定 opt-in `AssemblerDialect` 語法／編碼選項與 MCU 層級預設值。 |
+| `pseudo(syntax, expansion, *, operands=None)` | 宣告僅用於組譯階段的 1-to-1 或 1-to-N 偽指令展開。 |
+| `instr(pattern, *, syntax, cycles, name=None, operands=None, overrides=None, kind=None)` | 裝飾器，註冊指令編碼與語意（`syntax` 為 `str` 或非空 `Sequence[str]`，第 1 條為反組譯 canonical 格式；`kind`：`None`、`"call"` 或 `"return"`）。 |
 | `interrupt_check(fn)` | 裝飾器，註冊單一的步界中斷檢查函式 `fn(st) -> (event_name, cycles) \| None`。 |
 | `on_undefined_opcode(action, *, nop_cells=None, nop_cycles=None)` | 未定義指令政策：`"stop"` 或 `"nop"`（需提供 `nop_cells >= 1` 與 `nop_cycles >= 0`）。 |
 | `on_out_of_range(action, *, read_value=None)` | 記憶體越界存取政策：`"stop"` 或 `"ignore"`（需提供整數 `read_value`）。 |
@@ -108,7 +112,17 @@ mcu = load_mcu(path: str | os.PathLike[str])
 ### 語法
 
 ```python
-op = Operand(signed=False, relative=None, names=None, range=None)
+op = Operand(
+    signed=False,
+    relative=None,
+    names=None,
+    range=None,
+    scale=1,
+    bias=0,
+    fixed=None,
+    ignored=False,
+)
+dialect = AssemblerDialect(...)
 image = assemble(
     mcu,
     source,
@@ -117,16 +131,16 @@ image = assemble(
     include_paths=(),
     defines=None,
     endian=None,
-    case_sensitive_names=True,
+    case_sensitive_names=None,
 )
-image = Assembly(mcu, source, *, filename="<string>", include_paths=(), defines=None, endian=None, case_sensitive_names=True)
-image = Assembly.from_external(mcu, *, cells, sources, main_key, records=(), symbols=None, constants=None, case_sensitive_names=True)
+image = Assembly(mcu, source, *, filename="<string>", include_paths=(), defines=None, endian=None, case_sensitive_names=None)
+image = Assembly.from_external(mcu, *, cells, sources, main_key, records=(), symbols=None, constants=None, case_sensitive_names=None)
 image = Assembly.load(mcu, path)
 ```
 
 ### 說明
 
-`assemble()` 在不執行指令回呼函式的前提下回傳 `Assembly`。`MCU.instr(..., syntax=...)` 中的每個編碼欄位佔位符必須恰好出現一次，相鄰運算元之間必須有明確的非空白分隔符（如 `OP {a}, {b}` 或 `OP r{a}, r{b}`）。指示詞、前處理與 bundle 驗證細節請見[組譯器指南](assembler.md)。
+`assemble()` 在不執行指令回呼函式的前提下回傳 `Assembly`。`MCU.instr(..., syntax=...)` 中的每個 pattern 編碼欄位佔位符必須在每條語法中恰好出現一次，相鄰運算元之間必須有明確的非空白分隔符（如 `OP {a}, {b}` 或 `OP r{a}, r{b}`）。`Operand` 亦支援 `scale`/`bias`、零寬度 `fixed`/`ignored` 欄位及放寬的多對一 `names`。`AssemblerDialect`、`MCU.pseudo()`、指示詞、前處理與 bundle 驗證細節請見[組譯器指南](assembler.md)。
 
 ### `Assembly` 屬性與物件函式
 
@@ -140,7 +154,7 @@ image = Assembly.load(mcu, path)
 | `records()` | `tuple[SourceRecord, ...]` | 依 listing 順序傳回 `SourceRecord(addr, file, line, cells, is_instruction)`。 |
 | `listing()` | `str` | 格式化的位址、cell 十六進位、`file:line` 與來源行文字。 |
 | `save(path)` | `None` | 寫入 UTF-8 `.isa.json` bundle（LF 換行）。 |
-| `Assembly.from_external(mcu, *, cells, sources, main_key, records=(), symbols=None, constants=None, case_sensitive_names=True)` | `Assembly` | 驗證外部產生的 cell、原始碼、`SourceRecord`、符號與常數並建立 `"isasim-external-1"` bundle。 |
+| `Assembly.from_external(mcu, *, cells, sources, main_key, records=(), symbols=None, constants=None, case_sensitive_names=None)` | `Assembly` | 驗證外部產生的 cell、原始碼、`SourceRecord`、符號與常數並建立 `"isasim-external-1"` bundle。 |
 | `Assembly.load(mcu, path)` | `Assembly` | 從 bundle（`isasim-assembly-1`、`isasim-assembly-2` 或 `isasim-external-1`）載入並驗證雜湊、ISA 指紋與重建後的 cell。 |
 | `repr(image)` | `str` | `Assembly('<filename>', cells=<n>, symbols=<n>)`。 |
 
@@ -495,9 +509,9 @@ half_carry: 1
 
 ```bash
 rpk-isasim [-h] [-V] COMMAND ...
-rpk-isasim assemble MCU.py SOURCE.asm [-o OUTPUT] [--listing LISTING] [-I DIR]... [-D NAME[=VAL]]... [--endian {little,big}] [--case-insensitive]
-rpk-isasim run MCU.py [PROGRAM] --max-steps N [--format {hex,bin,asm,image}] [--space NAME] [--order {big,little}] [--base N] [--symbols FILE] [--script FILE] [--trace-reads] [-I DIR]... [-D NAME[=VAL]]... [--endian {little,big}] [--case-insensitive] [--max-cycles N] [--stuck-window N] [--stuck-ignore NAME]... [--trace FILE] [--trace-format {text,jsonl}]
-rpk-isasim repl MCU.py [PROGRAM] [--format {hex,bin,asm,image}] [--space NAME] [--order {big,little}] [--base N] [--symbols FILE] [--script FILE] [--trace-reads] [-I DIR]... [-D NAME[=VAL]]... [--endian {little,big}] [--case-insensitive]
+rpk-isasim assemble MCU.py SOURCE.asm [-o OUTPUT] [--listing LISTING] [-I DIR]... [-D NAME[=VAL]]... [--endian {little,big}] [--case-insensitive | --case-sensitive]
+rpk-isasim run MCU.py [PROGRAM] --max-steps N [--format {hex,bin,asm,image}] [--space NAME] [--order {big,little}] [--base N] [--symbols FILE] [--script FILE] [--trace-reads] [-I DIR]... [-D NAME[=VAL]]... [--endian {little,big}] [--case-insensitive | --case-sensitive] [--max-cycles N] [--stuck-window N] [--stuck-ignore NAME]... [--trace FILE] [--trace-format {text,jsonl}]
+rpk-isasim repl MCU.py [PROGRAM] [--format {hex,bin,asm,image}] [--space NAME] [--order {big,little}] [--base N] [--symbols FILE] [--script FILE] [--trace-reads] [-I DIR]... [-D NAME[=VAL]]... [--endian {little,big}] [--case-insensitive | --case-sensitive]
 ```
 
 ```python
@@ -513,7 +527,7 @@ rc = main(argv: list[str] | None = None) -> int
 - `run`：執行 `PROGRAM`（或設定腳本載入的狀態）直到停機或停止條件，並輸出 `RESULT stop_reason=... steps=... instructions=... cycles=... pc=...`。
 - `repl`：載入 `PROGRAM` 並執行選配的 `--script` `setup(sim)` 後，透過標準輸入／輸出啟動互動式除錯器。
 
-系統依 `.asm`（`asm`）與 `.isa.json`（`image`）副檔名自動判別格式；HEX 與 BIN 檔案必須明確指定 `--format`，BIN 亦須提供 `--base`。ASM 與 image 輸入不接受 `--space`、`--base`、`--order` 與 `--symbols`。在 `run` 與 `repl` 上使用 `-I`、`-D`、`--endian` 與 `--case-insensitive` 時，輸入格式必須為 ASM。
+系統依 `.asm`（`asm`）與 `.isa.json`（`image`）副檔名自動判別格式；HEX 與 BIN 檔案必須明確指定 `--format`，BIN 亦須提供 `--base`。ASM 與 image 輸入不接受 `--space`、`--base`、`--order` 與 `--symbols`。在 `run` 與 `repl` 上使用 `-I`、`-D`、`--endian`、`--case-insensitive` 與 `--case-sensitive` 時，輸入格式必須為 ASM。
 
 ### 範例
 
@@ -545,8 +559,9 @@ python -m rpkbin.isasim 0.3.0
 | `--listing LISTING` | `-` | `None` | `assemble` | 輸出格式化組譯清單檔案。 |
 | `-I DIR`、`--include-dir DIR` | `-` | `[]` | `assemble`、`run`/`repl`（ASM） | 可重複指定的引入檔搜尋目錄。 |
 | `-D NAME[=VAL]` | `-` | `[]` | `assemble`、`run`/`repl`（ASM） | 可重複指定的整數常數（`NAME` 預設設為 `1`；`VAL` 接受十進位／`0x`／`0b`／`0o` 字面值如 `-0x2`，不接受運算式）。 |
-| `--endian {little,big}` | `-` | `None` | `assemble`、`run`/`repl`（ASM） | 8 位元程式空間中多位元組 `.dw` 資料的位元組序。 |
-| `--case-insensitive` | `-` | `False` | `assemble`、`run`/`repl`（ASM） | 對標籤、常數與具名運算元不區分大小寫。 |
+| `--endian {little,big}` | `-` | `None`（沿用 `MCU` 方言預設） | `assemble`、`run`/`repl`（ASM） | 8 位元程式空間中多位元組 `.dw` 資料的位元組序。 |
+| `--case-insensitive` | `-` | `False` | `assemble`、`run`/`repl`（ASM） | 對標籤、常數與具名運算元不區分大小寫（覆寫 `MCU` 方言預設）。 |
+| `--case-sensitive` | `-` | `False` | `assemble`、`run`/`repl`（ASM） | 對標籤、常數與具名運算元區分大小寫（覆寫 `MCU` 方言預設）。 |
 | `--format {hex,bin,asm,image}` | `-` | `.asm`/`.isa.json` 自動判別 | `run`、`repl` | 明確指定程式輸入格式。 |
 | `--space NAME` | `-` | 程式空間 | `run`、`repl` | `hex` / `bin` 載入目標記憶體空間。 |
 | `--order {big,little}` | `-` | `None` | `run`、`repl` | 多位元組 cell（`cell_bits > 8`）的位元組序。 |

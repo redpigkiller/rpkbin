@@ -71,9 +71,16 @@ def _assembly_arguments(parser):
         action="store_true",
         help="treat labels, constants, and operand names case-insensitively",
     )
+    parser.add_argument(
+        "--case-sensitive",
+        action="store_true",
+        help="treat labels, constants, and operand names case-sensitively",
+    )
 
 
 def _assembly_options(args, parser):
+    if args.case_insensitive and getattr(args, "case_sensitive", False):
+        parser.error("--case-insensitive and --case-sensitive cannot be combined")
     defines, seen = {}, set()
     for item in args.D:
         try:
@@ -85,11 +92,16 @@ def _assembly_options(args, parser):
             parser.error(f"duplicate -D name {name!r}")
         defines[name] = value
         seen.add(key)
+    case_sensitive_names = (
+        False
+        if args.case_insensitive
+        else (True if getattr(args, "case_sensitive", False) else None)
+    )
     return dict(
         include_paths=args.include_dir,
         defines=defines,
         endian=args.endian,
-        case_sensitive_names=not args.case_insensitive,
+        case_sensitive_names=case_sensitive_names,
     )
 
 
@@ -217,8 +229,16 @@ def _main(argv=None, *, _prog="python -m rpkbin.isasim"):
             )
     if args.command == "assemble" or args.format == "asm":
         options = _assembly_options(args, parser)
-    elif args.include_dir or args.D or args.endian is not None or args.case_insensitive:
-        parser.error("-I, -D, --endian and --case-insensitive require ASM input")
+    elif (
+        args.include_dir
+        or args.D
+        or args.endian is not None
+        or args.case_insensitive
+        or args.case_sensitive
+    ):
+        parser.error(
+            "-I, -D, --endian, --case-insensitive and --case-sensitive require ASM input"
+        )
     else:
         options = {}
     sim = None

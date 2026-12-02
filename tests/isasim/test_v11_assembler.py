@@ -166,7 +166,7 @@ def test_range_selects_length_and_layout_addresses():
     "options",
     [
         {"names": {}},
-        {"names": {"One": 1, "Two": 1}},
+        {"names": {"a,b": 1}},
         {"names": {"One": 1}, "relative": "pc"},
         {"range": (0, 1), "relative": "pc"},
         {"range": (2, 1)},

@@ -7,7 +7,31 @@
 ## 語法
 
 ```python
-op = Operand(signed=False, relative=None, names=None, range=None)
+op = Operand(
+    signed=False,
+    relative=None,
+    names=None,
+    range=None,
+    scale=1,
+    bias=0,
+    fixed=None,
+    ignored=False,
+)
+dialect = AssemblerDialect(
+    suffix_radix=False,
+    allow_alpha_leading_hex=False,
+    prefix_radix=False,
+    char_literals=False,
+    allow_const_hash_prefix=False,
+    allow_double_eq_const=False,
+    allow_dotless_directives=False,
+    allow_slash_division=False,
+    current_addr_symbol=None,
+    comment_prefixes=(";",),
+    source_encodings=("utf-8-sig",),
+    endian=None,
+    case_sensitive_names=True,
+)
 image = assemble(
     mcu,
     source,
@@ -16,7 +40,7 @@ image = assemble(
     include_paths=(),
     defines=None,
     endian=None,
-    case_sensitive_names=True,
+    case_sensitive_names=None,
 )
 image = Assembly.load(mcu, path)
 image = Assembly.from_external(
@@ -27,14 +51,14 @@ image = Assembly.from_external(
     records=(),
     symbols=None,
     constants=None,
-    case_sensitive_names=True,
+    case_sensitive_names=None,
 )
 sim.load_assembly(image)
 rows = sim.source_context(where=None, *, context=2)
 ```
 
 ```bash
-rpk-isasim assemble MCU.py SOURCE.asm [-o OUTPUT] [--listing LISTING] [-I DIR]... [-D NAME[=VAL]]... [--endian {little,big}] [--case-insensitive]
+rpk-isasim assemble MCU.py SOURCE.asm [-o OUTPUT] [--listing LISTING] [-I DIR]... [-D NAME[=VAL]]... [--endian {little,big}] [--case-insensitive | --case-sensitive]
 ```
 
 ## 說明
@@ -46,23 +70,49 @@ rpk-isasim assemble MCU.py SOURCE.asm [-o OUTPUT] [--listing LISTING] [-I DIR]..
 - `Simulator.load_assembly(image)` 以原子方式替換程式記憶體並建立來源行對照，供 `source_context()`、`source_line()` 與 `filename:line` / `:line` 斷點使用。
 - `rpk-isasim assemble` 在未指定 `-o` / `--output` 時，預設輸出至 `<source_parent>/<source_stem>.isa.json`。
 
-## 宣告指令運算元
+## 宣告指令運算元、偽指令與組語方言
 
-`MCU.instr()` 以 `syntax` 範本作為組譯語法，並透過 `operands` 設定每個編碼字母欄位：
+`MCU.instr()` 支援以單一 `str` 或非空 `Sequence[str]` 作為 `syntax`（第 1 條為反組譯 canonical 輸出，全部條目皆供組譯比對），並透過 `operands` 設定編碼欄位或零寬度語法欄位：
 
 ```text
 MCU.instr(pattern, *, syntax, cycles, name=None, operands=None, overrides=None, kind=None) -> decorator
-Operand(signed: bool = False, relative: str | None = None, names: Mapping[str, int] | None = None, range: tuple[int, int] | None = None)
+MCU.pseudo(syntax, expansion, *, operands=None) -> None
+MCU.dialect(dialect=None, **kwargs) -> None
+Operand(signed: bool = False, relative: str | None = None, names: Mapping[str, int] | None = None, range: tuple[int, int] | None = None, scale: int = 1, bias: int = 0, fixed: int | None = None, ignored: bool = False)
 ```
 
 | 引數 | 型別 | 預設值 | 說明 |
 | :--- | :--- | :--- | :--- |
 | `signed` | `bool` | `False` | 將欄位數值以二補數有號整數編碼，而非無號原始整數。 |
 | `relative` | `str \| None` | `None` | 設為 `"pc"` 或 `"next_pc"` 時，組譯輸入為絕對目標 cell 位址，組譯器會編碼相對於該基準的有號位移，不依 PC 位寬環繞。 |
-| `names` | `Mapping[str, int] \| None` | `None` | 將識別碼名稱對應至欄位寬度內的唯一整數；反組譯時會還原為宣告名稱。 |
-| `range` | `tuple[int, int] \| None` | `None` | 在位址配置階段檢查的閉區間 `(lo, hi)` 篩選條件（不可依賴標籤）。 |
+| `names` | `Mapping[str, int] \| None` | `None` | 將非空名稱記號（不含空白與逗號，例如 `r0.3`）對應至縮放／偏移後範圍內的整數；支援多對一別名，反組譯時會還原為首個宣告名稱。 |
+| `range` | `tuple[int, int] \| None` | `None` | 在位址配置階段檢查的閉區間 `(lo, hi)` 邏輯值篩選條件（不可依賴標籤）。 |
+| `scale` | `int` | `1` | 正整數縮放倍率（`>= 1`）。組譯時檢查 `(value - bias) % scale == 0` 並編碼為 `(value - bias) // scale`，反組譯還原為 `raw * scale + bias`（搭配 `relative` 時於計算相對差值後套用）。 |
+| `bias` | `int` | `0` | 搭配 `scale` 使用的整數偏移量。 |
+| `fixed` | `int \| None` | `None` | 零寬度欄位（不可命名為 pattern 字母）：驗證運算式結果須等於此常數且編碼 0 位元。 |
+| `ignored` | `bool` | `False` | 零寬度欄位（不可命名為 pattern 字母）：驗證運算式／名稱後忽略，編碼 0 位元（反組譯為 `0` 或首個 `names` 鍵）。 |
 
-每個編碼欄位佔位符都必須在 `syntax` 中恰好出現一次。缺少、重複、相鄰或僅以空白隔開的佔位符都會被拒絕，必須使用明確分隔符，例如 `OP {a}, {b}` 或 `OP r{a}, r{b}`。Don't-care（`-`）位元一律編碼為 0。`names` 與 `range` 都不能與 `relative` 併用。當同一個助記詞有多個變體時，`range` 用於篩選可用範本，組譯結果必須恰好符合一個範本。`disassemble()` 會將有號欄位還原為有號整數、將相對欄位還原為絕對目標位址；指令回呼函式與 trace 事件仍收到或呈現原始解碼位元值。
+每個 pattern 編碼欄位佔位符都必須在每條 `syntax` 中恰好出現一次，且每個零寬度欄位都至少須出現在一條 `syntax` 中。缺少 pattern 欄位、重複欄位、相鄰或僅以空白隔開的佔位符都會被拒絕，必須使用明確分隔符（如 `OP {a}, {b}` 或 `OP r{a}, r{b}`）。Don't-care（`-`）位元一律編碼為 0。`names` 與 `range` 都不能與 `relative` 併用。同一指令多條語法別名若命中相同綁定會決定性去重；不同綁定或不同指令同時命中則報錯。
+
+`MCU.pseudo(syntax, expansion, *, operands=None)` 宣告僅用於組譯階段的 1-to-1 或 1-to-N 偽指令展開（展開後保留原行號於 `SourceRecord` 與 listing，遞迴深度上限 `16`，不可與實體指令同時命中）。
+
+`MCU.dialect(...)` 顯式宣告 opt-in `AssemblerDialect` 方言選項（納入 `_isa_hash`）：
+
+| 欄位 | 預設值 | 說明 |
+| :--- | :--- | :--- |
+| `suffix_radix` | `False` | 啟用後綴進位字面（`10h`、`0FFh`、`1010b`、`10d`、`77o`）。 |
+| `allow_alpha_leading_hex` | `False` | 決定性將 `[A-Fa-f][0-9A-Fa-f_]*[hH]`（例如 `#FFh`、`#ffh`、`DEADh`）與 `0xFF` 一併解析為十六進位字面（需同時啟用 `suffix_radix=True`，且會明確拒絕同名標籤／常數／`.set`／`-D` 符號以避免歧義）。 |
+| `prefix_radix` | `False` | 啟用前綴進位字面（`$FF` 十六進位、`%1010` 二進位）。 |
+| `char_literals` | `False` | 啟用單引號 ASCII 字元字面（`'A'`、`'\n'`、`'\x41'`）。 |
+| `allow_const_hash_prefix` | `False` | 允許常數定義右側加上可選 `#` 前綴（`FOO EQU #10h`）。 |
+| `allow_double_eq_const` | `False` | 啟用 `NAME == expr` 常數定義。 |
+| `allow_dotless_directives` | `False` | 允許省略指示詞前導點號（`ORG`、`DB`、`DW`、`DS`、`BYTE`、`WORD`、`ALIGN`、`EQU`、`SET`、`INCLUDE`、`IF`、`ELSIF`、`ELIF`、`ELSE`、`ENDIF`、`IFDEF`、`IFNDEF`）。 |
+| `allow_slash_division` | `False` | 啟用向零截斷的整數除法 `/`（與 `//` 向下整數除法並存；若 `comment_prefixes` 含 `"//"`，同行 `//` 會優先作為註解）。 |
+| `current_addr_symbol` | `None` | 設為 `"$"` 或 `"."`，在 Pass 1/2 運算式內代表目前 cell 位址 `addr`。 |
+| `comment_prefixes` | `(";",)` | 避開引號的註解起始符號序列（例如 `(";", "//")`）。 |
+| `source_encodings` | `("utf-8-sig",)` | 讀取 `.asm` 與 `.include` 檔案的編碼／fallback 順序（例如 `("utf-8-sig", "cp950")`）。 |
+| `endian` | `None` | 當呼叫端未覆寫（`endian=None`）時套用的 MCU 預設位元組序（`"little"` / `"big"`）。 |
+| `case_sensitive_names` | `True` | 當呼叫端未覆寫（`case_sensitive_names=None`）時套用的 MCU 預設大小寫區分設定。 |
 
 ## 原始碼語法
 
@@ -80,22 +130,24 @@ entry: PLUS limit
 
 | 陳述式 | 說明 |
 | :--- | :--- |
-| `label:` | 將標籤名稱綁定至目前的輸出 cell 位址。 |
-| `NAME = expr`、`NAME EQU expr`、`.equ NAME, expr` | 定義整數常數（支援前向引用，不可形成循環）。 |
+| `label:`、`label::`、`label :` | 將標籤名稱綁定至目前的輸出 cell 位址。 |
+| `NAME = expr`、`NAME EQU expr`、`.equ NAME, expr`、`NAME == expr` | 定義不可變整數常數（`NAME == expr` 需啟用 `allow_double_eq_const=True`；支援前向引用，不可形成循環）。 |
+| `.set NAME, expr`、`NAME SET expr` | 依原始碼／配置順序定義或重新賦值組譯期變數。 |
 | `.org expr` | 設定目前輸出 cell 位址（必須在配置階段求值，不可依賴後方標籤）。 |
 | `.cell expr[, expr ...]` | 輸出一個或多個無號原始程式 cell。 |
-| `.db v1, v2, ...` | 僅適用於 `cell_bits == 8` 的程式空間，接受 `-128..255`（負數以二補數編碼）。 |
-| `.dw v1, v2, ...` | 輸出 16 位元值（`-32768..65535`）；在 16 位元空間輸出一個 cell，在 8 位元空間依 `endian` 輸出兩個 cell。 |
+| `.db item, ...`、`.byte item, ...` | 僅適用於 `cell_bits == 8` 的程式空間，支援 `-128..255` 運算式與雙引號／單引號 ASCII 字串混寫（例如 `.db "OK", 'GO', 0`；啟用 `char_literals=True` 時 `'B' - 'A'` 等運算式仍依數值運算式求值）。 |
+| `.dw v1, v2, ...`、`.word v1, v2, ...` | 輸出 16 位元值（`-32768..65535`）；在 16 位元空間輸出一個 cell，在 8 位元空間依 `endian` 輸出兩個 cell。 |
 | `.space n[, fill]`、`.ds n[, fill]` | 輸出 `n >= 0` 個以 `fill` 填滿的 cell（預設 `0`，即使 `n=0` 仍會檢查無號 cell 範圍）；`n` 不可依賴標籤。 |
-| `MNEMONIC operand[, ...]` | 依 `MCU.instr()` 宣告編碼指令。 |
+| `.align n[, fill]` | 向上對齊至 `n >= 1` 的倍數，預設補 `0`。 |
+| `MNEMONIC operand[, ...]` | 依 `MCU.instr()` 編碼指令或展開 `MCU.pseudo()`。 |
 
-運算式支援十進位、`0x`、`0b`、`0o` 整數、標籤與常數、括號、一元 `+`、`-`、`~`，以及二元 `+`、`-`、`*`、`//`、`%`、`<<`、`>>`、`&`、`|`、`^`。運算式由組譯器 AST 求值器自行解析，不會交給 Python `eval()`。上限為每個運算式最多 4096 字元與 128 個 AST 節點、整數最多 4096 位元、位移量 `0..4096`，以及 64 層巢狀常數引用。`.cell` 資料行可標記標籤，但不是可執行斷點位置。
+運算式支援十進位、`0x`、`0b`、`0o` 整數（及透過 `AssemblerDialect` 開啟的後綴／前綴進位、ASCII 字元字面與目前位址計數器 `$`/`.`）、標籤與常數、`low(x)`（`x & 0xFF`）與 `high(x)`（`(x >> 8) & 0xFF`）、括號、一元 `+`、`-`、`~`，以及二元 `+`、`-`、`*`、`//`、`/`（啟用 `allow_slash_division=True` 時向零截斷）、`%`、`<<`、`>>`、`&`、`|`、`^`。運算式由組譯器 AST 求值器自行解析，不會交給 Python `eval()`。上限為每個運算式最多 4096 字元與 128 個 AST 節點、整數最多 4096 位元、位移量 `0..4096`，以及 64 層巢狀常數引用。`.cell` 資料行可標記標籤，但不是可執行斷點位置。
 
 ## 引入檔案與條件組譯
 
-`.include "path"` 會先搜尋包含該指令的檔案所在目錄，再依序搜尋 `include_paths`（若主來源為 `"<string>"` 等虛擬名稱，則僅搜尋 `include_paths`）。位於主檔目錄下的檔案以相對路徑作為來源鍵，其餘檔案使用 POSIX 絕對路徑。循環引入或深度超過 16 層會引發 `AssemblyError`。輸入檔案接受 UTF-8 BOM 並統一轉為 LF 換行；雙引號內的分號會視為檔名的一部分。
+`.include "path"`（或單引號 `.include 'path'`）會先搜尋包含該指令的檔案所在目錄，再依序搜尋 `include_paths`（若主來源為 `"<string>"` 等虛擬名稱，則僅搜尋 `include_paths`）。位於主檔目錄下的檔案以相對路徑作為來源鍵，其餘檔案使用 POSIX 絕對路徑。循環引入或深度超過 16 層會引發 `AssemblyError`。輸入檔案統一轉為 LF 換行並依 `source_encodings`（預設 `("utf-8-sig",)`）解碼；引號內的註解符號會被保留而不截斷。
 
-`.if`、`.elseif`、`.else`、`.endif`、`.ifdef` 與 `.ifndef` 必須在同一個檔案內成對開啟與關閉。未啟用分支不會進行運算式求值，也不會開啟其中的 `.include` 檔案。`.if` 與 `.elseif` 只能使用相依項已定義且不含標籤的常數；`.ifdef` 與 `.ifndef` 僅檢查常數名稱是否已定義。條件運算優先序由一元 `+`、`-`、`~`、`not`、`!` 開始，經算術與位元運算、左向右結合的比較運算（`==`、`!=`、`<`、`<=`、`>`、`>=`）、`and` 到 `or`，最後回傳 `0` 或 `1`（`and` 與 `or` 兩側皆會求值）。
+`.if`、`.elseif` / `.elsif` / `.elif`、`.else`、`.endif`、`.ifdef` 與 `.ifndef`（支援 `.if(expr)` 等不留空白的括號寫法）必須在同一個檔案內成對開啟與關閉。未啟用分支不會進行運算式求值，也不會開啟其中的 `.include` 檔案。條件式支援 `and` / `&&`、`or` / `||`、`not` / `!`、`defined(SYM)`、`low(x)`、`high(x)` 與左向右結合的比較運算（`==`、`!=`、`<`、`<=`、`>`、`>=`），回傳 `0` 或 `1`（其中 `&&` / `||` 具備短路語意以支援 `defined(SYM) && SYM == 1` 防護，而 `and` / `or` 兩側皆會求值）。
 
 ### 範例 1：引入檔案、條件組譯與可攜式 Bundle
 
@@ -232,8 +284,9 @@ rpk-isasim repl tiny_mcu.py path/to/demo.asm
 | `--listing LISTING` | `-` | `None` | 輸出格式化組譯清單至 `LISTING`（僅限 `assemble`）。 |
 | `-I DIR`、`--include-dir DIR` | `-` | `[]` | 可重複指定的引入檔搜尋目錄。 |
 | `-D NAME[=VAL]` | `-` | `[]` | 可重複指定的整數常數定義（省略值時設為 `1`；`VAL` 接受如 `-0x2` 的整數字面值，不接受運算式）。 |
-| `--endian {little,big}` | `-` | `None` | 8 位元程式空間中多位元組 `.dw` 資料的位元組序。 |
-| `--case-insensitive` | `-` | `False` | 對標籤、常數與具名運算元不區分大小寫。 |
+| `--endian {little,big}` | `-` | `None`（沿用 `MCU` 方言預設） | 8 位元程式空間中多位元組 `.dw` 資料的位元組序。 |
+| `--case-insensitive` | `-` | `False` | 對標籤、常數與具名運算元不區分大小寫（覆寫 `MCU` 方言預設）。 |
+| `--case-sensitive` | `-` | `False` | 對標籤、常數與具名運算元區分大小寫（覆寫 `MCU` 方言預設）。 |
 
 在 REPL 中，`source [where] [context]` 會輸出 `filename:line pc=0xADDR`，以 `> line: text` 標示目前行、`  line: text` 顯示上下文，並在下方列出 `cells: 0x...`。`where` 與停止提示在有對照時會顯示同一份來源檢視，無對照時印出 `no source at 0xADDR`，對照過期時印出 `source unavailable: ...`。全部 25 個 REPL 命令與 7 個別名請見 [API 參考](reference.md#cli-與-repl)。
 

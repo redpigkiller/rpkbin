@@ -11,9 +11,11 @@ import pytest
 
 from rpkbin.isasim import (
     Assembly,
+    AssemblerDialect,
     MCU,
     Device,
     Event,
+    Operand,
     RunResult,
     Simulator,
     Snapshot,
@@ -113,6 +115,12 @@ _CONTRACTS = [
     (Snapshot.load, {"path": str | os.PathLike[str]}, Snapshot),
     (Assembly.save, {"path": str | os.PathLike[str]}, None),
     (Assembly.load, {"mcu": MCU, "path": str | os.PathLike[str]}, Assembly),
+    (MCU.dialect, {"dialect": AssemblerDialect | None}, None),
+    (
+        MCU.pseudo,
+        {"syntax": str, "expansion": str | Sequence[str], "operands": dict[str, Operand] | None},
+        None,
+    ),
     (load_mcu, {"path": str | os.PathLike[str]}, MCU),
     (run_repl, {"sim": Simulator, "stdin": TextIO, "stdout": TextIO}, None),
 ]

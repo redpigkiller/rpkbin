@@ -1,5 +1,6 @@
 """Declarative machine definitions and pattern validation."""
 
+import codecs
 import hashlib as _hashlib
 import importlib.util
 import inspect
@@ -64,6 +65,107 @@ def _operand_bounds(width, signed):
     return low, (1 << (width - int(signed))) - 1
 
 
+@_dataclass(frozen=True, slots=True)
+class AssemblerDialect:
+    """Opt-in assembly source dialect and MCU-level assembler defaults."""
+
+    suffix_radix: bool = False
+    allow_alpha_leading_hex: bool = False
+    prefix_radix: bool = False
+    char_literals: bool = False
+    allow_const_hash_prefix: bool = False
+    allow_double_eq_const: bool = False
+    allow_dotless_directives: bool = False
+    allow_slash_division: bool = False
+    current_addr_symbol: str | None = None
+    comment_prefixes: tuple[str, ...] = (";",)
+    source_encodings: tuple[str, ...] = ("utf-8-sig",)
+    endian: str | None = None
+    case_sensitive_names: bool = True
+
+    def __post_init__(self):
+        for field_name in (
+            "suffix_radix",
+            "allow_alpha_leading_hex",
+            "prefix_radix",
+            "char_literals",
+            "allow_const_hash_prefix",
+            "allow_double_eq_const",
+            "allow_dotless_directives",
+            "allow_slash_division",
+            "case_sensitive_names",
+        ):
+            value = getattr(self, field_name)
+            if type(value) is not bool:
+                _error(field_name, value, "bool")
+        if self.allow_alpha_leading_hex and not self.suffix_radix:
+            _error(
+                "allow_alpha_leading_hex",
+                self.allow_alpha_leading_hex,
+                "suffix_radix=True when allow_alpha_leading_hex=True",
+            )
+        if self.current_addr_symbol not in (None, "$", "."):
+            _error("current_addr_symbol", self.current_addr_symbol, "None, '$', or '.'")
+        if self.endian not in (None, "little", "big"):
+            _error("endian", self.endian, "None, 'little', or 'big'")
+        if (
+            not isinstance(self.comment_prefixes, _Sequence)
+            or isinstance(self.comment_prefixes, (str, bytes, bytearray))
+            or not self.comment_prefixes
+        ):
+            _error(
+                "comment_prefixes",
+                self.comment_prefixes,
+                "nonempty sequence of prefix strings",
+            )
+        prefixes = tuple(self.comment_prefixes)
+        if (
+            any(
+                not isinstance(item, str)
+                or not item
+                or any(ch.isspace() or ch in ('"', "'") for ch in item)
+                for item in prefixes
+            )
+            or len(set(prefixes)) != len(prefixes)
+        ):
+            _error(
+                "comment_prefixes",
+                self.comment_prefixes,
+                "unique nonempty strings without whitespace or quotes",
+            )
+        object.__setattr__(self, "comment_prefixes", prefixes)
+        if (
+            not isinstance(self.source_encodings, _Sequence)
+            or isinstance(self.source_encodings, (str, bytes, bytearray))
+            or not self.source_encodings
+        ):
+            _error(
+                "source_encodings",
+                self.source_encodings,
+                "nonempty sequence of encoding names",
+            )
+        encodings = tuple(self.source_encodings)
+        if any(not isinstance(item, str) or not item for item in encodings) or len(
+            set(encodings)
+        ) != len(encodings):
+            _error(
+                "source_encodings",
+                self.source_encodings,
+                "unique nonempty encoding names",
+            )
+        for item in encodings:
+            try:
+                codecs.lookup(item)
+            except LookupError as error:
+                raise MCUDefinitionError(
+                    f"source_encodings={self.source_encodings!r}: unknown encoding {item!r}"
+                ) from error
+        object.__setattr__(self, "source_encodings", encodings)
+
+
+_DEFAULT_DIALECT = AssemblerDialect()
+
+
 @_dataclass(frozen=True)
 class Operand:
     """Encoding interpretation; relative operands contain target cell addresses."""
@@ -72,10 +174,29 @@ class Operand:
     relative: str | None = None
     names: _Mapping[str, int] | None = None
     range: tuple[int, int] | None = None
+    scale: int = 1
+    bias: int = 0
+    fixed: int | None = None
+    ignored: bool = False
 
     def __hash__(self):
         names = None if self.names is None else frozenset(self.names.items())
-        return hash((self.signed, self.relative, names, self.range))
+        return hash(
+            (
+                self.signed,
+                self.relative,
+                names,
+                self.range,
+                self.scale,
+                self.bias,
+                self.fixed,
+                self.ignored,
+            )
+        )
+
+    @property
+    def _is_zero_width(self) -> bool:
+        return self.fixed is not None or self.ignored
 
     def __post_init__(self):
         if type(self.signed) is not bool or self.relative not in (
@@ -88,6 +209,30 @@ class Operand:
                 (self.signed, self.relative),
                 "bool signed and pc/next_pc/None relative",
             )
+        if type(self.scale) is not int or self.scale < 1:
+            _error("scale", self.scale, "integer >= 1")
+        if type(self.bias) is not int:
+            _error("bias", self.bias, "integer")
+        if self.fixed is not None and type(self.fixed) is not int:
+            _error("fixed", self.fixed, "integer or None")
+        if type(self.ignored) is not bool:
+            _error("ignored", self.ignored, "bool")
+        if self.fixed is not None and self.ignored:
+            _error("operand", self, "fixed and ignored are mutually exclusive")
+        if self._is_zero_width:
+            if (
+                self.signed
+                or self.relative is not None
+                or self.scale != 1
+                or self.bias != 0
+            ):
+                _error(
+                    "operand",
+                    self,
+                    "zero-width operand requires signed=False, relative=None, scale=1, bias=0",
+                )
+            if self.fixed is not None and self.range is not None:
+                _error("operand", self, "fixed operand cannot specify range")
 
         if self.relative is not None and (
             self.names is not None or self.range is not None
@@ -99,11 +244,18 @@ class Operand:
             names = dict(self.names)
             if any(
                 not isinstance(key, str)
-                or re.fullmatch(_IDENTIFIER, key) is None
+                or not key
+                or any(ch.isspace() or ch == "," or ord(ch) < 32 for ch in key)
                 or type(value) is not int
                 for key, value in names.items()
-            ) or len(set(names.values())) != len(names):
-                _error("names", names, "unique integer values keyed by identifiers")
+            ):
+                _error(
+                    "names",
+                    names,
+                    "integer values keyed by nonempty tokens without whitespace or commas",
+                )
+            if self.fixed is not None and self.fixed not in names.values():
+                _error("names", names, f"must include fixed={self.fixed}")
             object.__setattr__(self, "names", _MappingProxyType(names))
         if self.range is not None and (
             not isinstance(self.range, tuple)
@@ -114,10 +266,12 @@ class Operand:
             _error("range", self.range, "pair of integers (lo, hi), lo <= hi")
 
     def _validate_width(self, letter, width):
-        lo, hi = _operand_bounds(width, self.signed)
+        raw_lo, raw_hi = _operand_bounds(width, self.signed)
+        lo = raw_lo * self.scale + self.bias
+        hi = raw_hi * self.scale + self.bias
         if self.names is not None:
             for name, value in self.names.items():
-                if not lo <= value <= hi:
+                if (value - self.bias) % self.scale != 0 or not lo <= value <= hi:
                     _error(f"operand {letter} names[{name!r}]", value, f"{lo}..{hi}")
         if self.range is not None and not lo <= self.range[0] <= self.range[1] <= hi:
             _error(f"operand {letter} range", self.range, f"{lo}..{hi}")
@@ -285,6 +439,7 @@ class MCUDescription:
     irq_lines: tuple[str, ...]
     aliases: tuple[tuple[str, str], ...]
     has_instruction_kinds: bool
+    thread_selector: str | None = None
 
 
 def _description_text(value):
@@ -303,8 +458,11 @@ class MCU:
         self._aliases = {}
         self._mem_aliases: dict[str, MemAliasInfo] = {}
         self._instructions = []
+        self._pseudos: list[dict[str, object]] = []
+        self._dialect: AssemblerDialect = _DEFAULT_DIALECT
         self._policies = {}
         self._interrupt = None
+        self._thread_selector: str | None = None
         self._validated = False
 
     def __repr__(self) -> str:
@@ -360,6 +518,9 @@ class MCU:
             has_instruction_kinds=any(
                 ins["kind"] is not None for ins in self._instructions
             ),
+            thread_selector=None
+            if self._thread_selector is None
+            else _description_text(self._thread_selector),
         )
 
     def _name_check(self, name):
@@ -497,6 +658,13 @@ class MCU:
         self._aliases[name] = target
         self._validated = False
 
+    def thread_selector(self, target: str) -> None:
+        """Declare a non-PC register or register.field as the thread selector."""
+        if not isinstance(target, str) or not target.strip():
+            _error("thread_selector", target, "nonempty register or register.field")
+        self._thread_selector = target.strip()
+        self._validated = False
+
     @property
     def mem_aliases(self) -> _Mapping[str, MemAliasInfo]:
         """Return declared memory aliases in declaration order."""
@@ -533,6 +701,49 @@ class MCU:
     def irq_line(self, name):
         self._name_check(name)
         self._irqs.append(name)
+        self._validated = False
+
+    @property
+    def assembler_dialect(self) -> AssemblerDialect:
+        """Return the declared assembler dialect configuration."""
+        return self._dialect
+
+    def dialect(self, dialect: AssemblerDialect | None = None, **kwargs) -> None:
+        """Configure opt-in assembler dialect options and defaults."""
+        if dialect is not None:
+            if not isinstance(dialect, AssemblerDialect) or kwargs:
+                _error(
+                    "dialect",
+                    dialect,
+                    "AssemblerDialect instance without extra keyword options",
+                )
+            self._dialect = dialect
+        elif kwargs:
+            try:
+                self._dialect = AssemblerDialect(**kwargs)
+            except TypeError as error:
+                raise MCUDefinitionError(f"dialect: {error}") from error
+        else:
+            _error("dialect", None, "AssemblerDialect instance or keyword options")
+        self._validated = False
+
+    def pseudo(
+        self,
+        syntax: str,
+        expansion: str | _Sequence[str],
+        *,
+        operands: dict[str, Operand] | None = None,
+    ) -> None:
+        """Declare a macro-like pseudo-instruction expanding to declared instructions."""
+        if operands is not None and not isinstance(operands, dict):
+            _error("operands", operands, "dict or None")
+        self._pseudos.append(
+            {
+                "syntax": syntax,
+                "expansion": expansion,
+                "operands": {} if operands is None else dict(operands),
+            }
+        )
         self._validated = False
 
     def instr(
@@ -645,11 +856,16 @@ class MCU:
                 for k, v in self._policies.items()
             ),
             self._interrupt,
+            self._thread_selector,
+            self._dialect,
             tuple(
                 (
                     ins.get("name"),
                     ins.get("pattern"),
-                    ins.get("syntax"),
+                    tuple(ins["syntax"])
+                    if isinstance(ins.get("syntax"), _Sequence)
+                    and not isinstance(ins.get("syntax"), (str, bytes, bytearray))
+                    else ins.get("syntax"),
                     ins.get("cycles"),
                     ins.get("fn"),
                     ins.get("overrides"),
@@ -662,8 +878,12 @@ class MCU:
                                 ov.relative,
                                 ov.range,
                                 tuple(ov.names.items())
-                                if isinstance(ov.names, dict)
+                                if isinstance(ov.names, _Mapping)
                                 else ov.names,
+                                ov.scale,
+                                ov.bias,
+                                ov.fixed,
+                                ov.ignored,
                             )
                             if isinstance(ov, Operand)
                             else ov,
@@ -674,6 +894,38 @@ class MCU:
                     else ins.get("operands"),
                 )
                 for ins in self._instructions
+            ),
+            tuple(
+                (
+                    p.get("syntax"),
+                    tuple(p["expansion"])
+                    if isinstance(p.get("expansion"), _Sequence)
+                    and not isinstance(p.get("expansion"), (str, bytes, bytearray))
+                    else p.get("expansion"),
+                    tuple(
+                        (
+                            ok,
+                            (
+                                ov.signed,
+                                ov.relative,
+                                ov.range,
+                                tuple(ov.names.items())
+                                if isinstance(ov.names, _Mapping)
+                                else ov.names,
+                                ov.scale,
+                                ov.bias,
+                                ov.fixed,
+                                ov.ignored,
+                            )
+                            if isinstance(ov, Operand)
+                            else ov,
+                        )
+                        for ok, ov in p.get("operands", {}).items()
+                    )
+                    if isinstance(p.get("operands"), dict)
+                    else p.get("operands"),
+                )
+                for p in self._pseudos
             ),
         )
 
@@ -703,6 +955,23 @@ class MCU:
                 _error(policy, None, "explicit declaration")
         if not self._instructions:
             _error("instruction count", 0, "at least one instruction")
+        if self._thread_selector is not None:
+            parts = self._thread_selector.split(".")
+            alias = self._aliases.get(parts[0])
+            if alias is not None:
+                parts = alias.split(".") + parts[1:]
+            meta = self._registers.get(parts[0]) if parts else None
+            if (
+                meta is None
+                or meta["is_pc"]
+                or len(parts) > 2
+                or (len(parts) == 2 and parts[1] not in meta["fields"])
+            ):
+                _error(
+                    "thread_selector",
+                    self._thread_selector,
+                    "declared non-PC register or register.field",
+                )
         cell_bits = programs[0]["cell_bits"]
         names = []
         for ins in self._instructions:
@@ -728,15 +997,39 @@ class MCU:
                 )
             letters = list(dict.fromkeys(c for c in pattern if c.isalpha()))
             operands = ins.get("operands", {})
-            if not isinstance(operands, dict) or any(
-                key not in letters or not isinstance(value, Operand)
-                for key, value in operands.items()
-            ):
+            if not isinstance(operands, dict):
                 _error(
-                    "operands", operands, "pattern letters mapped to Operand instances"
+                    "operands", operands, "dict mapping operand names to Operand instances"
                 )
-            for letter, operand in operands.items():
-                operand._validate_width(letter, pattern.count(letter))
+            for key, value in operands.items():
+                if not isinstance(key, str) or not isinstance(value, Operand):
+                    _error(
+                        "operands",
+                        operands,
+                        "operand names mapped to Operand instances",
+                    )
+                if key in letters:
+                    if value._is_zero_width:
+                        _error(
+                            "operands",
+                            key,
+                            "pattern letter operand cannot be fixed or ignored",
+                        )
+                    value._validate_width(key, pattern.count(key))
+                else:
+                    if (
+                        re.fullmatch(_IDENTIFIER, key) is None
+                        or not value._is_zero_width
+                    ):
+                        _error(
+                            "operands",
+                            key,
+                            "pattern letter or identifier mapped to fixed/ignored Operand",
+                        )
+            zero_width = tuple(
+                key for key, op in operands.items() if op._is_zero_width
+            )
+            allowed = set(letters) | set(zero_width)
             params = list(inspect.signature(ins["fn"]).parameters.values())
             actual = [p.name for p in params[1:]]
             missing = [c for c in letters if c not in actual]
@@ -760,13 +1053,75 @@ class MCU:
                     actual,
                     f"first State parameter; missing={missing}, extra={extra}",
                 )
-            try:
-                for _, field, _, _ in string.Formatter().parse(ins["syntax"]):
-                    if field is not None and field not in letters:
-                        _error("syntax field", field, letters)
-                ins["syntax"].format(**dict.fromkeys(letters, 0))
-            except (ValueError, KeyError, IndexError, TypeError) as error:
-                _error("syntax", ins["syntax"], str(error))
+            raw_syntax = ins["syntax"]
+            if isinstance(raw_syntax, str):
+                if not raw_syntax:
+                    _error(
+                        "syntax",
+                        raw_syntax,
+                        "nonempty string or nonempty sequence of strings",
+                    )
+                syntaxes = (raw_syntax,)
+            elif isinstance(raw_syntax, _Sequence) and not isinstance(
+                raw_syntax, (bytes, bytearray)
+            ):
+                if not raw_syntax or any(
+                    not isinstance(item, str) or not item for item in raw_syntax
+                ):
+                    _error(
+                        "syntax",
+                        raw_syntax,
+                        "nonempty sequence of nonempty strings",
+                    )
+                syntaxes = tuple(raw_syntax)
+            else:
+                _error(
+                    "syntax",
+                    raw_syntax,
+                    "nonempty string or nonempty sequence of strings",
+                )
+            seen_zero_width = set()
+            dummy = dict.fromkeys(allowed, 0)
+            for syn in syntaxes:
+                seen_in_syn = set()
+                try:
+                    for _, field, _, conversion in string.Formatter().parse(syn):
+                        if field is not None:
+                            if conversion is not None:
+                                _error("syntax", syn, "conversions are not supported")
+                            if field not in allowed:
+                                _error("syntax field", field, sorted(allowed))
+                            if field in seen_in_syn:
+                                _error(
+                                    "syntax field",
+                                    field,
+                                    "unique placeholder per syntax",
+                                )
+                            seen_in_syn.add(field)
+                            if field in zero_width:
+                                seen_zero_width.add(field)
+                    missing_letters = [
+                        letter for letter in letters if letter not in seen_in_syn
+                    ]
+                    if missing_letters:
+                        _error(
+                            "syntax",
+                            syn,
+                            f"missing pattern fields {missing_letters}",
+                        )
+                    syn.format(**dummy)
+                except (ValueError, KeyError, IndexError, TypeError) as error:
+                    _error("syntax", syn, str(error))
+            unused_zero = [key for key in zero_width if key not in seen_zero_width]
+            if unused_zero:
+                _error(
+                    "operands",
+                    unused_zero,
+                    "zero-width operand must appear in at least one syntax",
+                )
+            ins["syntaxes"] = syntaxes
+            ins["canonical_syntax"] = syntaxes[0]
+            ins["zero_width"] = zero_width
             ins["compiled"] = pattern
             ins["length"] = len(pattern) // cell_bits
             ins["letters"] = letters
@@ -809,6 +1164,98 @@ class MCU:
                         (left["name"], right["name"]),
                         "disjoint fixed bits",
                     )
+        for pseudo in self._pseudos:
+            syn = pseudo["syntax"]
+            if not isinstance(syn, str) or not syn:
+                _error("pseudo syntax", syn, "nonempty string")
+            placeholders = []
+            try:
+                for literal, field, fmt_spec, conversion in string.Formatter().parse(syn):
+                    if field is not None:
+                        if (
+                            not field
+                            or re.fullmatch(_IDENTIFIER, field) is None
+                            or conversion is not None
+                            or fmt_spec
+                            or field in placeholders
+                        ):
+                            _error(
+                                "pseudo syntax",
+                                syn,
+                                "unique identifier placeholders without format specs or conversions",
+                            )
+                        if placeholders and not literal.strip():
+                            _error(
+                                "pseudo syntax",
+                                syn,
+                                "explicit non-whitespace delimiters between placeholders",
+                            )
+                        placeholders.append(field)
+            except (ValueError, KeyError, IndexError, TypeError) as error:
+                _error("pseudo syntax", syn, str(error))
+            raw_exp = pseudo["expansion"]
+            if isinstance(raw_exp, str):
+                if not raw_exp.strip():
+                    _error(
+                        "pseudo expansion",
+                        raw_exp,
+                        "nonempty string or sequence of nonempty strings",
+                    )
+                exp_tuple = (raw_exp,)
+            elif isinstance(raw_exp, _Sequence) and not isinstance(
+                raw_exp, (bytes, bytearray)
+            ):
+                if not raw_exp or any(
+                    not isinstance(item, str) or not item.strip() for item in raw_exp
+                ):
+                    _error(
+                        "pseudo expansion",
+                        raw_exp,
+                        "nonempty sequence of nonempty strings",
+                    )
+                exp_tuple = tuple(raw_exp)
+            else:
+                _error(
+                    "pseudo expansion",
+                    raw_exp,
+                    "nonempty string or sequence of nonempty strings",
+                )
+            p_ops = pseudo.get("operands", {})
+            if not isinstance(p_ops, dict):
+                _error("pseudo operands", p_ops, "dict or None")
+            for key, op in p_ops.items():
+                if key not in placeholders or not isinstance(op, Operand):
+                    _error(
+                        "pseudo operands",
+                        key,
+                        "syntax placeholder mapped to Operand",
+                    )
+                if op.relative is not None or op.signed or op.scale != 1 or op.bias != 0:
+                    _error(
+                        "pseudo operand",
+                        key,
+                        "relative=None, signed=False, scale=1, bias=0",
+                    )
+            dummy = dict.fromkeys(placeholders, "0")
+            for tmpl in exp_tuple:
+                try:
+                    for _, field, fmt_spec, conversion in string.Formatter().parse(tmpl):
+                        if field is not None:
+                            if (
+                                conversion is not None
+                                or fmt_spec
+                                or field not in placeholders
+                            ):
+                                _error(
+                                    "pseudo expansion",
+                                    tmpl,
+                                    f"placeholders from {placeholders}",
+                                )
+                    tmpl.format(**dummy)
+                except (ValueError, KeyError, IndexError, TypeError) as error:
+                    _error("pseudo expansion", tmpl, str(error))
+            pseudo["placeholders"] = tuple(placeholders)
+            pseudo["compiled_expansion"] = exp_tuple
         self._program = programs[0]["name"]
         self._pc = pcs[0]["name"]
         self._validated = True

@@ -313,7 +313,11 @@ def test_u7_15_and_cc07_session_ergonomics_and_cli_flags(
     import inspect
 
     sig = inspect.signature(DebugSession.view_state)
-    assert list(sig.parameters) == ["self", "memory_space", "memory_filter", "hide_uninit"]
+    assert list(sig.parameters)[:4] == ["self", "memory_space", "memory_filter", "hide_uninit"]
+    assert all(
+        p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        for p in sig.parameters.values()
+    )
 
     parser = build_parser()
     args = parser.parse_args(["mcu.py", "prog.asm", "--host", "localhost", "-p", "8123", "--open"])

@@ -15,8 +15,18 @@ from dataclasses import dataclass as _dataclass
 from pathlib import Path as _Path
 
 from .errors import AssemblyError, LoadError
-from .mcu import MCU, Operand, _IDENTIFIER, _operand_bounds
-from ._preprocess import _Preprocessor, _constant, _label
+from .mcu import MCU, Operand, _DEFAULT_DIALECT, _IDENTIFIER, _operand_bounds
+from ._preprocess import (
+    _CurrentAddr,
+    _Preprocessor,
+    _ShortCircuitOp,
+    _check_symbol_name,
+    _constant_or_set,
+    _label,
+    _parse_expression,
+    _read_source_file,
+    _strip_comment,
+)
 
 
 def _canonical(value):
@@ -33,13 +43,25 @@ def _operand_payload(op):
         data["names"] = list(op.names.items())
     if op.range is not None:
         data["range"] = op.range
+    if op.scale != 1:
+        data["scale"] = op.scale
+    if op.bias != 0:
+        data["bias"] = op.bias
+    if op.fixed is not None:
+        data["fixed"] = op.fixed
+    if op.ignored:
+        data["ignored"] = True
     return data
 
 
 def _instruction_payload(ins):
+    syntaxes = ins.get("syntaxes")
+    if syntaxes is None:
+        raw = ins["syntax"]
+        syntaxes = (raw,) if isinstance(raw, str) else tuple(raw)
     data = {
         "pattern": ins["compiled"],
-        "syntax": ins["syntax"],
+        "syntax": syntaxes[0] if len(syntaxes) == 1 else list(syntaxes),
         "name": ins["name"],
         "cycles": ins["cycles"],
         "operands": {
@@ -53,22 +75,57 @@ def _instruction_payload(ins):
     return data
 
 
+def _dialect_payload(dialect):
+    if dialect == _DEFAULT_DIALECT:
+        return None
+    return {
+        "suffix_radix": dialect.suffix_radix,
+        "allow_alpha_leading_hex": dialect.allow_alpha_leading_hex,
+        "prefix_radix": dialect.prefix_radix,
+        "char_literals": dialect.char_literals,
+        "allow_const_hash_prefix": dialect.allow_const_hash_prefix,
+        "allow_double_eq_const": dialect.allow_double_eq_const,
+        "allow_dotless_directives": dialect.allow_dotless_directives,
+        "allow_slash_division": dialect.allow_slash_division,
+        "current_addr_symbol": dialect.current_addr_symbol,
+        "comment_prefixes": list(dialect.comment_prefixes),
+        "source_encodings": list(dialect.source_encodings),
+        "endian": dialect.endian,
+        "case_sensitive_names": dialect.case_sensitive_names,
+    }
+
+
+def _pseudo_payload(pseudo):
+    data = {
+        "syntax": pseudo["syntax"],
+        "expansion": list(pseudo["compiled_expansion"]),
+    }
+    ops = pseudo.get("operands", {})
+    if ops:
+        data["operands"] = {
+            key: _operand_payload(op) for key, op in ops.items()
+        }
+    return data
+
+
 def _isa_hash(mcu):
-    return _digest(
-        _canonical(
-            {
-                "name": mcu._name,
-                "spaces": list(mcu._spaces.values()),
-                "registers": list(mcu._registers.values()),
-                "irqs": mcu._irqs,
-                "policies": mcu._policies,
-                "description": getattr(mcu, "_description_sha256", None),
-                "instructions": [
-                    _instruction_payload(ins) for ins in mcu._instructions
-                ],
-            }
-        )
-    )
+    payload = {
+        "name": mcu._name,
+        "spaces": list(mcu._spaces.values()),
+        "registers": list(mcu._registers.values()),
+        "irqs": mcu._irqs,
+        "policies": mcu._policies,
+        "description": getattr(mcu, "_description_sha256", None),
+        "instructions": [
+            _instruction_payload(ins) for ins in mcu._instructions
+        ],
+    }
+    dialect_data = _dialect_payload(mcu._dialect)
+    if dialect_data is not None:
+        payload["dialect"] = dialect_data
+    if mcu._pseudos:
+        payload["pseudos"] = [_pseudo_payload(p) for p in mcu._pseudos]
+    return _digest(_canonical(payload))
 
 
 def _name_key(case_sensitive_names):
@@ -76,16 +133,22 @@ def _name_key(case_sensitive_names):
 
 
 class _Source:
-    def __init__(self, filename, case_sensitive_names):
+    def __init__(self, filename, case_sensitive_names, dialect=_DEFAULT_DIALECT):
         self.filename = filename
         self.line = 1
         self.chain = ()
         self.labels = {}
         self.label_names = set()
         self.constants = {}
+        self.const_names = set()
+        self.set_names = set()
+        self.set_values = {}
+        self.const_addrs = {}
+        self.current_addr = None
         self.values = {}
         self.layout_values = {}
         self.name_key = _name_key(case_sensitive_names)
+        self.dialect = dialect
 
     def fail(self, reason):
         chain = f" (included from {' -> '.join(self.chain)})" if self.chain else ""
@@ -95,21 +158,41 @@ class _Source:
         self.filename, self.line, _, self.chain = location
 
     def expression(self, text, stack=(), *, without_labels=False):
-        if len(text) > 4096:
-            self.fail("expression too long")
-        try:
-            tree = _ast.parse(text.strip(), mode="eval")
-        except (SyntaxError, ValueError, RecursionError) as error:
-            self.fail(f"invalid expression {text!r}: {error}")
-        if sum(1 for _ in _ast.walk(tree)) > 128:
-            self.fail("expression too complex")
-        return self._evaluate(tree.body, stack, without_labels)
+        node = _parse_expression(text, self, self.dialect, conditional=False)
+        return self._evaluate(node, stack, without_labels)
 
     def _evaluate(self, node, stack, without_labels, *, conditional=False):
         if isinstance(node, _ast.Constant) and type(node.value) is int:
             result = node.value
+        elif isinstance(node, _CurrentAddr):
+            if self.current_addr is None:
+                self.fail(f"current address symbol {node.symbol!r} is not available here")
+            result = self.current_addr
+        elif isinstance(node, _ast.Call):
+            fn = node.func.id
+            if conditional and fn == "defined":
+                sym_key = self.name_key(node.args[0].id)
+                result = int(sym_key in self.constants or sym_key in self.set_names)
+            elif fn == "low":
+                val = self._evaluate(
+                    node.args[0], stack, without_labels, conditional=conditional
+                )
+                result = val & ((1 << 8) - 1)
+            elif fn == "high":
+                val = self._evaluate(
+                    node.args[0], stack, without_labels, conditional=conditional
+                )
+                result = (val >> 8) & ((1 << 8) - 1)
+            else:
+                self.fail(f"unsupported expression call {fn!r}")
         elif isinstance(node, _ast.Name):
             name = self.name_key(node.id)
+            if name in self.set_values:
+                return self.set_values[name]
+            if name in self.set_names:
+                self.fail(
+                    f"reassignable symbol {node.id!r} has no resolvable value here"
+                )
             if without_labels and name in self.label_names:
                 self.fail(f"layout expression may not depend on label {node.id!r}")
             if name in self.labels:
@@ -122,13 +205,23 @@ class _Source:
             if name in stack or len(stack) > 64:
                 self.fail(f"cyclic constant {node.id!r}")
             expression = self.constants[name]
-            result = (
-                self.expression(
-                    expression, (*stack, name), without_labels=without_labels
-                )
-                if isinstance(expression, str)
-                else expression
-            )
+            if isinstance(expression, str):
+                saved_addr = self.current_addr
+                saved_sets = self.set_values
+                self.set_values = {}
+                if name in self.const_addrs:
+                    self.current_addr = self.const_addrs[name]
+                elif self.dialect.current_addr_symbol is not None:
+                    self.current_addr = None
+                try:
+                    result = self.expression(
+                        expression, (*stack, name), without_labels=without_labels
+                    )
+                finally:
+                    self.current_addr = saved_addr
+                    self.set_values = saved_sets
+            else:
+                result = expression
             values[name] = result
             return result
         elif (
@@ -141,6 +234,15 @@ class _Source:
                     node.operand, stack, without_labels, conditional=True
                 )
             )
+        elif conditional and isinstance(node, _ShortCircuitOp):
+            left = self._evaluate(node.left, stack, without_labels, conditional=True)
+            if node.op == "&&":
+                if not bool(left):
+                    return 0
+            elif bool(left):
+                return 1
+            right = self._evaluate(node.right, stack, without_labels, conditional=True)
+            return int(bool(right))
         elif conditional and isinstance(node, _ast.BoolOp):
             left, right = (
                 self._evaluate(value, stack, without_labels, conditional=True)
@@ -193,24 +295,40 @@ class _Source:
                 _ast.BitOr: _operator.or_,
                 _ast.BitXor: _operator.xor,
             }
-            if type(node.op) not in operations:
-                self.fail("unsupported expression operator")
-            left, right = (
-                self._evaluate(
-                    node.left, stack, without_labels, conditional=conditional
-                ),
-                self._evaluate(
-                    node.right, stack, without_labels, conditional=conditional
-                ),
-            )
-            if (
-                isinstance(node.op, (_ast.LShift, _ast.RShift))
-                and not 0 <= right <= 4096
-            ):
-                self.fail(f"shift count {right} outside range 0..4096")
-            if isinstance(node.op, (_ast.FloorDiv, _ast.Mod)) and right == 0:
-                self.fail("division by zero in expression")
-            result = operations[type(node.op)](left, right)
+            if isinstance(node.op, _ast.Div):
+                if not self.dialect.allow_slash_division:
+                    self.fail("unsupported expression operator")
+                left, right = (
+                    self._evaluate(
+                        node.left, stack, without_labels, conditional=conditional
+                    ),
+                    self._evaluate(
+                        node.right, stack, without_labels, conditional=conditional
+                    ),
+                )
+                if right == 0:
+                    self.fail("division by zero in expression")
+                quotient = abs(left) // abs(right)
+                result = -quotient if (left < 0) ^ (right < 0) else quotient
+            else:
+                if type(node.op) not in operations:
+                    self.fail("unsupported expression operator")
+                left, right = (
+                    self._evaluate(
+                        node.left, stack, without_labels, conditional=conditional
+                    ),
+                    self._evaluate(
+                        node.right, stack, without_labels, conditional=conditional
+                    ),
+                )
+                if (
+                    isinstance(node.op, (_ast.LShift, _ast.RShift))
+                    and not 0 <= right <= 4096
+                ):
+                    self.fail(f"shift count {right} outside range 0..4096")
+                if isinstance(node.op, (_ast.FloorDiv, _ast.Mod)) and right == 0:
+                    self.fail("division by zero in expression")
+                result = operations[type(node.op)](left, right)
         else:
             self.fail("unsupported expression; integers and named constants required")
         if result.bit_length() > 4096:
@@ -222,26 +340,26 @@ def _is_word_char(ch: str) -> bool:
     return ch.isalnum() or ch == "_"
 
 
-def _template(ins, source):
+def _compile_template(syntax_str, required_fields, allowed_fields, label, source):
     tokens, names = [], []
-    for literal, field, _, conversion in _string.Formatter().parse(ins["syntax"]):
+    for literal, field, _, conversion in _string.Formatter().parse(syntax_str):
         if field is not None and names and not literal.strip():
             source.fail(
-                f"instruction syntax {ins['syntax']!r}: explicit operand delimiters required"
+                f"{label} {syntax_str!r}: explicit operand delimiters required"
             )
         for piece in _re.split(r"(\s+)", literal):
             if piece:
                 tokens.append(("ws" if piece.isspace() else "lit", piece))
         if field is not None:
-            if conversion is not None or field in names:
+            if conversion is not None or field in names or field not in allowed_fields:
                 source.fail(
-                    f"instruction syntax {ins['syntax']!r}: unique unconverted placeholders required"
+                    f"{label} {syntax_str!r}: unique unconverted placeholders required"
                 )
             names.append(field)
             tokens.append(("field", field))
-    if sorted(names) != sorted(ins["letters"]):
+    if any(field not in names for field in required_fields):
         source.fail(
-            f"instruction syntax {ins['syntax']!r}: every pattern field must appear once"
+            f"{label} {syntax_str!r}: every pattern field must appear once"
         )
     chunks = []
     for idx, (kind, text) in enumerate(tokens):
@@ -264,9 +382,27 @@ def _template(ins, source):
     return _re.compile("".join(chunks), _re.IGNORECASE)
 
 
-def _operand_names(ins, source):
+def _template(syntax_str, ins, source):
+    allowed = set(ins["letters"]) | set(ins.get("zero_width", ()))
+    return _compile_template(
+        syntax_str, ins["letters"], allowed, "instruction syntax", source
+    )
+
+
+def _pseudo_template(pseudo, source):
+    placeholders = pseudo["placeholders"]
+    return _compile_template(
+        pseudo["syntax"],
+        placeholders,
+        set(placeholders),
+        "pseudo-instruction syntax",
+        source,
+    )
+
+
+def _operand_names(entry, source):
     tables = {}
-    for letter, operand in ins.get("operands", {}).items():
+    for letter, operand in entry.get("operands", {}).items():
         if operand.names is None:
             continue
         table = {}
@@ -279,14 +415,37 @@ def _operand_names(ins, source):
     return tables
 
 
-def _select_instruction(text, templates, source):
-    matches, rejections = [], []
+def _dedup_instruction_matches(matches):
+    deduped = []
+    seen_by_name = {}
+    for ins, arguments in matches:
+        ops = ins.get("operands", {})
+        sig = tuple(
+            (
+                key,
+                val.strip() if isinstance(val, str) else val,
+            )
+            for key, val in sorted(arguments.items())
+            if not (key in ops and ops[key].fixed is not None)
+        )
+        prior = seen_by_name.setdefault(ins["name"], [])
+        if any(existing == sig for existing in prior):
+            continue
+        prior.append(sig)
+        deduped.append((ins, arguments))
+    return deduped
+
+
+def _expand_statement(text, templates, pseudo_templates, source, depth=0):
+    real_matches, rejections = [], []
     for ins, pattern, names in templates:
         match = pattern.fullmatch(text)
         if match is None:
             continue
         arguments = match.groupdict()
         for letter, operand in ins.get("operands", {}).items():
+            if letter not in arguments:
+                continue
             argument = arguments[letter]
             if letter in names:
                 key = source.name_key(argument.strip())
@@ -296,7 +455,7 @@ def _select_instruction(text, templates, source):
                     )
                     break
                 value = names[letter][key]
-            elif operand.range is not None:
+            elif operand.range is not None or operand.fixed is not None:
                 try:
                     value = source.expression(argument, without_labels=True)
                 except AssemblyError as error:
@@ -304,25 +463,126 @@ def _select_instruction(text, templates, source):
                     break
             else:
                 continue
+            if operand.fixed is not None and value != operand.fixed:
+                rejections.append(
+                    f"{ins['name']}: operand {letter}={value} must equal {operand.fixed}"
+                )
+                break
             if operand.range is not None:
                 lo, hi = operand.range
-                if not lo <= value <= hi:
+                if not lo <= value <= hi or (value - operand.bias) % operand.scale != 0:
                     rejections.append(
                         f"{ins['name']}: operand {letter}={value} outside range {lo}..{hi}"
                     )
                     break
             arguments[letter] = value
         else:
-            matches.append((ins, arguments))
-    if len(matches) != 1:
-        reasons = f"; {'; '.join(rejections)}" if not matches and rejections else ""
+            real_matches.append((ins, arguments))
+    deduped_real = _dedup_instruction_matches(real_matches)
+
+    pseudo_matches = []
+    for pseudo, pattern, names in pseudo_templates:
+        match = pattern.fullmatch(text)
+        if match is None:
+            continue
+        arguments = match.groupdict()
+        for field, operand in pseudo.get("operands", {}).items():
+            argument = arguments[field]
+            if field in names:
+                key = source.name_key(argument.strip())
+                if key not in names[field]:
+                    rejections.append(
+                        f"pseudo {pseudo['syntax']!r}: operand {field}={argument!r} is not a declared name"
+                    )
+                    break
+                value = names[field][key]
+            elif operand.range is not None or operand.fixed is not None:
+                try:
+                    value = source.expression(argument, without_labels=True)
+                except AssemblyError as error:
+                    rejections.append(f"pseudo {pseudo['syntax']!r}: {error}")
+                    break
+            else:
+                arguments[field] = argument.strip()
+                continue
+            if operand.fixed is not None and value != operand.fixed:
+                rejections.append(
+                    f"pseudo {pseudo['syntax']!r}: operand {field}={value} must equal {operand.fixed}"
+                )
+                break
+            if operand.range is not None:
+                lo, hi = operand.range
+                if not lo <= value <= hi:
+                    rejections.append(
+                        f"pseudo {pseudo['syntax']!r}: operand {field}={value} outside range {lo}..{hi}"
+                    )
+                    break
+            arguments[field] = argument.strip()
+        else:
+            for field in pseudo["placeholders"]:
+                if isinstance(arguments[field], str):
+                    arguments[field] = arguments[field].strip()
+            pseudo_matches.append((pseudo, arguments))
+
+    if deduped_real and pseudo_matches:
         source.fail(
-            f"instruction {text!r}: expected one syntax match, found {len(matches)}{reasons}"
+            f"instruction {text!r}: ambiguous match between instruction and pseudo-instruction"
         )
-    return matches[0]
+    if len(deduped_real) > 1:
+        source.fail(
+            f"instruction {text!r}: expected one syntax match, found {len(deduped_real)}"
+        )
+    if len(deduped_real) == 1:
+        return [deduped_real[0]], []
+    if len(pseudo_matches) > 1:
+        source.fail(
+            f"instruction {text!r}: expected one syntax match, found {len(pseudo_matches)}"
+        )
+    if len(pseudo_matches) == 1:
+        if depth >= 16:
+            source.fail("pseudo-instruction expansion depth exceeds 16")
+        pseudo, args = pseudo_matches[0]
+        used_fields = {
+            used
+            for tmpl in pseudo["compiled_expansion"]
+            for _, used, _, _ in _string.Formatter().parse(tmpl)
+            if used is not None
+        }
+        extra_exprs = [
+            args[field]
+            for field, operand in pseudo.get("operands", {}).items()
+            if operand.ignored
+            and field not in used_fields
+            and isinstance(args[field], str)
+        ]
+        expanded = []
+        for tmpl in pseudo["compiled_expansion"]:
+            sub_text = tmpl.format(**args).strip()
+            sub_stmts, sub_extra = _expand_statement(
+                sub_text, templates, pseudo_templates, source, depth=depth + 1
+            )
+            expanded.extend(sub_stmts)
+            extra_exprs.extend(sub_extra)
+        return expanded, extra_exprs
+    reasons = f"; {'; '.join(rejections)}" if rejections else ""
+    source.fail(
+        f"instruction {text!r}: expected one syntax match, found 0{reasons}"
+    )
 
 
-def _encode(ins, arguments, addr, size, source):
+def _encode(ins, arguments, addr, size, source, *, stmt_addr=None):
+    source.current_addr = addr if stmt_addr is None else stmt_addr
+    for key, op in ins.get("operands", {}).items():
+        if op._is_zero_width and key in arguments:
+            argument = arguments[key]
+            if isinstance(argument, str):
+                value = source.expression(argument)
+                if op.fixed is not None and value != op.fixed:
+                    source.fail(f"operand {key}={value} must equal {op.fixed}")
+                if op.range is not None:
+                    lo, hi = op.range
+                    if not lo <= value <= hi:
+                        source.fail(f"operand {key}={value} outside range {lo}..{hi}")
     values = {}
     for letter in ins["letters"]:
         width = ins["compiled"].count(letter)
@@ -333,10 +593,19 @@ def _encode(ins, arguments, addr, size, source):
             if not 0 <= value < size:
                 source.fail(f"target {value} outside program range 0..{size - 1}")
             value -= addr + (ins["length"] if op.relative == "next_pc" else 0)
+        if (value - op.bias) % op.scale != 0:
+            source.fail(
+                f"operand {letter}={value} does not align to scale={op.scale}, bias={op.bias}"
+            )
+        encoded = (value - op.bias) // op.scale
         low, high = _operand_bounds(width, op.signed)
-        if not low <= value <= high:
-            source.fail(f"operand {letter}={value} outside range {low}..{high}")
-        values[letter] = value & ((1 << width) - 1)
+        if not low <= encoded <= high:
+            val_low = low * op.scale + op.bias
+            val_high = high * op.scale + op.bias
+            source.fail(
+                f"operand {letter}={value} outside range {val_low}..{val_high}"
+            )
+        values[letter] = encoded & ((1 << width) - 1)
     remaining = {key: ins["compiled"].count(key) for key in values}
     word = 0
     for char in ins["compiled"]:
@@ -354,33 +623,190 @@ def _encode(ins, arguments, addr, size, source):
     )
 
 
-def _data_layout(directive, rest, cell_bits, endian, source):
-    arguments = rest.split(",")
-    if directive in (".space", ".ds"):
+_STRING_ESCAPES = {
+    "n": 10,
+    "r": 13,
+    "t": 9,
+    "0": 0,
+    "\\": 92,
+    '"': 34,
+    "'": 39,
+}
+
+
+def _split_csv(text: str, source: _Source) -> list[str]:
+    stripped = text.strip()
+    if not stripped:
+        return []
+    items: list[str] = []
+    start = 0
+    in_double = False
+    in_single = False
+    escaped = False
+    depth = 0
+    for index, ch in enumerate(stripped):
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                prev_word = index > 0 and (
+                    stripped[index - 1].isalnum() or stripped[index - 1] == "_"
+                )
+                if not prev_word:
+                    in_single = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    source.fail(f"unmatched ')' in {text!r}")
+            elif ch == "," and depth == 0:
+                piece = stripped[start:index].strip()
+                if not piece:
+                    source.fail(f"empty argument in {text!r}")
+                items.append(piece)
+                start = index + 1
+    if in_double or in_single:
+        source.fail(f"unterminated string or character literal in {text!r}")
+    if depth != 0:
+        source.fail(f"unmatched '(' in {text!r}")
+    tail = stripped[start:].strip()
+    if not tail:
+        source.fail(f"empty argument in {text!r}")
+    items.append(tail)
+    return items
+
+
+def _parse_ascii_string(arg: str, source: _Source) -> tuple[int, ...] | None:
+    cleaned = arg.strip()
+    if len(cleaned) < 2 or cleaned[0] not in ('"', "'") or cleaned[-1] != cleaned[0]:
+        return None
+    quote = cleaned[0]
+    out: list[int] = []
+    pos = 1
+    end = len(cleaned) - 1
+    if quote == "'":
+        scan = pos
+        while scan < end:
+            if cleaned[scan] == "\\":
+                scan += 2
+            elif cleaned[scan] == "'":
+                return None
+            else:
+                scan += 1
+    while pos < end:
+        ch = cleaned[pos]
+        if ch == quote:
+            source.fail(f"invalid string literal {cleaned!r}")
+        if ch == "\\":
+            pos += 1
+            if pos >= end:
+                source.fail(f"unterminated escape in string literal {cleaned!r}")
+            esc = cleaned[pos]
+            if esc in _STRING_ESCAPES:
+                out.append(_STRING_ESCAPES[esc])
+                pos += 1
+            elif esc == "x":
+                if pos + 2 >= end:
+                    source.fail(f"incomplete \\xHH escape in {cleaned!r}")
+                digits = cleaned[pos + 1 : pos + 3]
+                if not all(c in "0123456789abcdefABCDEF" for c in digits):
+                    source.fail(f"invalid \\x escape {digits!r} in {cleaned!r}")
+                code = int(digits, 16)
+                if code > 127:
+                    source.fail(f"non-ASCII character code {code} in {cleaned!r}")
+                out.append(code)
+                pos += 3
+            else:
+                source.fail(f"unsupported escape \\{esc} in {cleaned!r}")
+        else:
+            code = ord(ch)
+            if code > 127:
+                source.fail(f"non-ASCII character {ch!r} in {cleaned!r}")
+            out.append(code)
+            pos += 1
+    return tuple(out)
+
+
+_LAYOUT_DIRECTIVES = frozenset(
+    {".org", ".cell", ".db", ".byte", ".dw", ".word", ".space", ".ds", ".align"}
+)
+_DOTLESS_LAYOUT_DIRECTIVES = frozenset(item[1:] for item in _LAYOUT_DIRECTIVES)
+
+
+def _data_layout(directive, rest, addr, cell_bits, endian, source):
+    canonical = {".byte": ".db", ".word": ".dw"}.get(directive, directive)
+    arguments = _split_csv(rest, source)
+    if canonical in (".space", ".ds"):
         if len(arguments) not in (1, 2):
             source.fail(f"{directive} expects a count and optional fill")
         count = source.expression(arguments[0], without_labels=True)
         if count < 0:
             source.fail(f"{directive} count {count} outside range 0 or more")
         return (".space", arguments[1:] or ["0"], count)
-    if directive == ".db" and cell_bits != 8:
+    if canonical == ".align":
+        if len(arguments) not in (1, 2):
+            source.fail(f"{directive} expects an alignment and optional fill")
+        align = source.expression(arguments[0], without_labels=True)
+        if align < 1:
+            source.fail(f"{directive} alignment {align} outside range 1 or more")
+        pad = (align - (addr % align)) % align
+        return (".space", arguments[1:] or ["0"], pad)
+    if canonical not in (".cell", ".db", ".dw"):
+        source.fail(f"unknown directive {directive!r}")
+    if canonical == ".db" and cell_bits != 8:
         source.fail(f"{directive} requires cell_bits=8, got {cell_bits}; use .cell")
-    if directive == ".dw" and cell_bits not in (8, 16):
+    if canonical == ".dw" and cell_bits not in (8, 16):
         source.fail(f"{directive} requires cell_bits=8 or 16, got {cell_bits}")
+    if not arguments:
+        source.fail(f"{directive} expects at least one argument")
+    if canonical == ".db":
+        items = []
+        total = 0
+        for arg in arguments:
+            parsed = _parse_ascii_string(arg, source)
+            if parsed is not None:
+                items.append((True, parsed))
+                total += len(parsed)
+            else:
+                items.append((False, arg))
+                total += 1
+        return ".db", items, total
     factor = 1
-    if directive == ".dw" and cell_bits == 8:
+    if canonical == ".dw" and cell_bits == 8:
         if endian is None:
             source.fail(
                 f"{directive} with cell_bits=8 requires endian='little' or 'big'"
             )
         factor = 2
-    if directive not in (".cell", ".db", ".dw"):
-        source.fail(f"unknown directive {directive!r}")
-    return directive, arguments, len(arguments) * factor
+    return canonical, arguments, len(arguments) * factor
 
 
 def _emit_data(directive, arguments, length, cell_bits, endian, source):
-    values = tuple(source.expression(arg) for arg in arguments)
+    if directive == ".db":
+        values_list = []
+        for is_str, payload in arguments:
+            if is_str:
+                values_list.extend(payload)
+            else:
+                values_list.append(source.expression(payload))
+        values = tuple(values_list)
+    else:
+        values = tuple(source.expression(arg) for arg in arguments)
     width = {".db": 8, ".dw": 16}.get(directive, cell_bits)
     low = -(1 << (width - 1)) if directive in (".db", ".dw") else 0
     high = (1 << width) - 1
@@ -417,7 +843,7 @@ class Assembly:
         include_paths=(),
         defines: dict[str, int] | None = None,
         endian: str | None = None,
-        case_sensitive_names: bool = True,
+        case_sensitive_names: bool | None = None,
     ):
         self._assemble(
             mcu,
@@ -456,13 +882,20 @@ class Assembly:
             ) from error
         source = source.removeprefix("\ufeff")
         mcu._validate()
-        context = _Source(filename, case_sensitive_names)
+        dialect = mcu._dialect
+        if endian is None:
+            endian = dialect.endian
+        if case_sensitive_names is None:
+            case_sensitive_names = dialect.case_sensitive_names
         if endian not in (None, "little", "big"):
-            context.fail(f"endian={endian!r}: expected None, 'little' or 'big'")
+            _Source(filename, True, dialect).fail(
+                f"endian={endian!r}: expected None, 'little' or 'big'"
+            )
         if type(case_sensitive_names) is not bool:
-            context.fail(
+            _Source(filename, True, dialect).fail(
                 f"case_sensitive_names={case_sensitive_names!r}: expected bool"
             )
+        context = _Source(filename, case_sensitive_names, dialect)
         defines = {} if defines is None else defines
         if not isinstance(defines, dict):
             context.fail(f"defines={defines!r}: expected dict[str, int]")
@@ -477,19 +910,22 @@ class Assembly:
                 context.fail(
                     f"defines entry {name!r}={value!r}: expected an identifier and an integer"
                 )
+            _check_symbol_name(name, context)
             key = context.name_key(name)
             if key in define_keys:
                 context.fail(f"duplicate name {name!r}")
-            define_keys[key] = (name, None)
+            define_keys[key] = (name, None, "const")
             self._defines[name] = value
             context.constants[key] = value
+            context.const_names.add(key)
         expanded = _Preprocessor(
             filename,
             source,
             include_paths,
             self._defines,
-            _Source(filename, case_sensitive_names),
+            _Source(filename, case_sensitive_names, dialect),
             replay,
+            dialect,
         ).expansion
         self._sources = expanded.sources
         self._includes = expanded.includes
@@ -500,12 +936,19 @@ class Assembly:
                 or self._defines
                 or endian is not None
                 or not case_sensitive_names
+                or case_sensitive_names != dialect.case_sensitive_names
+                or endian != dialect.endian
             )
             else "isasim-assembly-1"
         )
         templates = [
-            (ins, _template(ins, context), _operand_names(ins, context))
+            (ins, _template(syn, ins, context), _operand_names(ins, context))
             for ins in mcu._instructions
+            for syn in ins["syntaxes"]
+        ]
+        pseudo_templates = [
+            (pseudo, _pseudo_template(pseudo, context), _operand_names(pseudo, context))
+            for pseudo in mcu._pseudos
         ]
         self._source, self._filename = source, filename
         self._endian, self._case_sensitive_names = endian, case_sensitive_names
@@ -515,39 +958,62 @@ class Assembly:
         statements, definitions = [], define_keys
         for line, location in enumerate(expanded.lines):
             context.locate(location)
-            text = location[2].partition(";")[0].strip()
+            text = _strip_comment(location[2], dialect.comment_prefixes).strip()
             label = _label(text)
             if label:
                 name = label[1]
+                _check_symbol_name(name, context)
                 key = context.name_key(name)
                 if key in definitions:
                     context.fail(f"duplicate name {name!r}")
-                definitions[key] = (name, line)
+                definitions[key] = (name, line, "label")
                 context.label_names.add(key)
                 statements.append((line, "label", name))
                 text = text[label.end() :].strip()
-            constant = _constant(text)
-            if constant:
-                name, expression = constant.groups()
+            assigned = _constant_or_set(text, dialect)
+            if assigned:
+                kind, name, expression = assigned
+                _check_symbol_name(name, context)
                 key = context.name_key(name)
-                if key in definitions:
-                    context.fail(f"duplicate name {name!r}")
-                definitions[key] = (name, line)
-                context.constants[key] = expression
+                if kind == "set":
+                    if key in definitions and definitions[key][2] != "set":
+                        context.fail(f"duplicate name {name!r}")
+                    definitions.setdefault(key, (name, line, "set"))
+                    context.set_names.add(key)
+                    statements.append((line, "set", (key, expression)))
+                else:
+                    if key in definitions:
+                        context.fail(f"duplicate name {name!r}")
+                    definitions[key] = (name, line, "const")
+                    context.constants[key] = expression
+                    context.const_names.add(key)
+                    statements.append((line, "const_pos", key))
             elif text:
                 statements.append((line, "text", text))
         addr, output = 0, []
         for line, kind, text in statements:
             context.locate(expanded.lines[line])
+            context.current_addr = addr
             if kind == "label":
                 if not 0 <= addr < size:
                     context.fail(f"label {text!r} outside program range")
                 context.labels[context.name_key(text)] = addr
                 continue
-            if text.startswith("."):
-                pieces = text.split(None, 1)
-                directive, rest = pieces[0], pieces[1] if len(pieces) == 2 else ""
-                directive = directive.lower()
+            if kind == "const_pos":
+                context.const_addrs[text] = addr
+                continue
+            if kind == "set":
+                set_key, set_expr = text
+                context.set_values[set_key] = context.expression(set_expr)
+                continue
+            pieces = text.split(None, 1)
+            head = pieces[0].lower() if pieces else ""
+            if text.startswith(".") or (
+                dialect.allow_dotless_directives
+                and head in _DOTLESS_LAYOUT_DIRECTIVES
+            ):
+                directive = head if text.startswith(".") else "." + head
+                rest = pieces[1] if len(pieces) == 2 else ""
                 if directive == ".org":
                     try:
                         addr = context.expression(rest)
@@ -557,41 +1023,100 @@ class Assembly:
                         context.fail(f"origin {addr} outside program range")
                     continue
                 statement, arguments, length = _data_layout(
-                    directive, rest, self._cell_bits, endian, context
+                    directive, rest, addr, self._cell_bits, endian, context
                 )
+                if (
+                    not 0 <= addr <= size
+                    or addr + length > size
+                    or (length > 0 and addr == size)
+                ):
+                    context.fail(
+                        f"output at {addr} length {length} outside program range"
+                    )
+                snap_sets = dict(context.set_values) if context.set_values else None
+                output.append(
+                    (line, addr, "data", (statement, arguments, length), snap_sets, ())
+                )
+                addr += length
             else:
-                statement, arguments = _select_instruction(text, templates, context)
-                length = statement["length"]
-            if not 0 <= addr < size or addr + length > size:
-                context.fail(f"output at {addr} length {length} outside program range")
-            output.append((line, addr, statement, arguments, length))
-            addr += length
+                stmt_addr = addr
+                expanded_stmts, extra_exprs = _expand_statement(
+                    text, templates, pseudo_templates, context
+                )
+                snap_sets = dict(context.set_values) if context.set_values else None
+                sub_items = []
+                for statement, arguments in expanded_stmts:
+                    length = statement["length"]
+                    if not 0 <= addr < size or addr + length > size:
+                        context.fail(
+                            f"output at {addr} length {length} outside program range"
+                        )
+                    sub_items.append((addr, statement, arguments))
+                    addr += length
+                output.append(
+                    (
+                        line,
+                        stmt_addr,
+                        "instr",
+                        sub_items,
+                        snap_sets,
+                        tuple(extra_exprs),
+                    )
+                )
         # Validate even unused constants, using their declaration's diagnostics.
+        final_set_values = dict(context.set_values)
+        context.set_values = {}
         self._constants = {}
         for key in context.constants:
-            name, declaration = definitions[key]
+            name, declaration, _ = definitions[key]
             if declaration is None:
                 self._constants[name] = self._defines[name]
             else:
                 context.locate(expanded.lines[declaration])
                 self._constants[name] = context.expression(name)
+        for key, value in final_set_values.items():
+            name = definitions[key][0]
+            self._constants[name] = value
         self._cells, self._entries, self._entry_files = {}, [], []
-        for line, addr, statement, arguments, length in output:
+        for line, stmt_addr, entry_kind, payload, snap_sets, extra_exprs in output:
             context.locate(expanded.lines[line])
-            instruction = not isinstance(statement, str)
-            if instruction:
-                cells = _encode(statement, arguments, addr, size, context)
-            else:
+            context.set_values = snap_sets or {}
+            context.current_addr = stmt_addr
+            if entry_kind == "data":
+                statement, arguments, length = payload
                 cells = _emit_data(
                     statement, arguments, length, self._cell_bits, endian, context
                 )
-            for offset, cell in enumerate(cells):
-                if addr + offset in self._cells:
-                    context.fail(f"output overlap at cell {addr + offset}")
-                self._cells[addr + offset] = cell
-            if cells:
-                self._entries.append((addr, cells, context.line, instruction))
-                self._entry_files.append(context.filename)
+                for offset, cell in enumerate(cells):
+                    if stmt_addr + offset in self._cells:
+                        context.fail(f"output overlap at cell {stmt_addr + offset}")
+                    self._cells[stmt_addr + offset] = cell
+                if cells:
+                    self._entries.append((stmt_addr, cells, context.line, False))
+                    self._entry_files.append(context.filename)
+            else:
+                for expr in extra_exprs:
+                    context.expression(expr)
+                combined_cells: list[int] = []
+                for sub_addr, statement, arguments in payload:
+                    cells = _encode(
+                        statement,
+                        arguments,
+                        sub_addr,
+                        size,
+                        context,
+                        stmt_addr=stmt_addr,
+                    )
+                    for offset, cell in enumerate(cells):
+                        if sub_addr + offset in self._cells:
+                            context.fail(f"output overlap at cell {sub_addr + offset}")
+                        self._cells[sub_addr + offset] = cell
+                    combined_cells.extend(cells)
+                if combined_cells:
+                    self._entries.append(
+                        (stmt_addr, tuple(combined_cells), context.line, True)
+                    )
+                    self._entry_files.append(context.filename)
         if not self._cells:
             context.fail("no emitted cells")
         self._entries = tuple(self._entries)
@@ -610,12 +1135,14 @@ class Assembly:
         records: _Iterable[SourceRecord] = (),
         symbols: _Mapping[str, int] | None = None,
         constants: _Mapping[str, int] | None = None,
-        case_sensitive_names: bool = True,
+        case_sensitive_names: bool | None = None,
     ) -> Assembly:
         """Build a validated Assembly bundle from an external compiler or linker."""
         if not isinstance(mcu, MCU):
             raise AssemblyError(f"mcu={mcu!r}: expected MCU")
         mcu._validate()
+        if case_sensitive_names is None:
+            case_sensitive_names = mcu._dialect.case_sensitive_names
         cell_bits = mcu._spaces[mcu._program]["cell_bits"]
         size = mcu._spaces[mcu._program]["size"]
         isa_hash = _isa_hash(mcu)
@@ -926,7 +1453,13 @@ class Assembly:
             if format_name == "isasim-external-1":
                 image = cls._load_external(mcu, data)
             elif format_name == "isasim-assembly-1":
-                image = cls(mcu, source, filename=filename)
+                image = cls(
+                    mcu,
+                    source,
+                    filename=filename,
+                    endian=None,
+                    case_sensitive_names=True,
+                )
             else:
                 image = cls._load_expanded(mcu, data, source, filename)
             rebuilt = image._payload()
@@ -1067,7 +1600,7 @@ def assemble(
     include_paths=(),
     defines: dict[str, int] | None = None,
     endian: str | None = None,
-    case_sensitive_names: bool = True,
+    case_sensitive_names: bool | None = None,
 ) -> Assembly:
     """Assemble source without executing instruction semantics."""
     return Assembly(
@@ -1082,8 +1615,11 @@ def assemble(
 
 
 def _assemble_file(mcu, path, **options):
+    if not isinstance(mcu, MCU):
+        raise AssemblyError(f"mcu={mcu!r}: expected MCU")
+    mcu._validate()
     try:
-        source = _Path(path).read_text(encoding="utf-8-sig")
+        source = _read_source_file(_Path(path), mcu._dialect.source_encodings)
     except (OSError, UnicodeError) as error:
         raise LoadError(f"path={str(path)!r}: {error}") from error
     return assemble(mcu, source, filename=str(_Path(path).resolve()), **options)

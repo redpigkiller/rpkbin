@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import deque
 from collections.abc import Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass
+import importlib
 from pathlib import Path
 from runpy import run_path
+import sys
 from typing import Any
 
 from rpkbin.isasim import (
@@ -14,6 +18,7 @@ from rpkbin.isasim import (
     DebugError,
     Event,
     IsaSimError,
+    LoadError,
     MCU,
     MCUDefinitionError,
     RunResult,
@@ -26,6 +31,120 @@ from rpkbin.isasim import (
     assemble,
     load_mcu,
 )
+from rpkbin.isasim._preprocess import _read_source_file
+from rpkbin.isasim.stimulus import Device as _BaseDevice
+
+_LARGE_SPACE_THRESHOLD = 4096
+_DEFAULT_MEMORY_PAGE_SIZE = 256
+_MAX_MEMORY_PAGE_SIZE = 4096
+
+
+def _device_has_peek(dev: object) -> bool:
+    peek_fn = getattr(dev, "peek", None)
+    return (
+        callable(peek_fn)
+        and getattr(peek_fn, "__func__", None) is not _BaseDevice.peek
+    )
+
+
+def _is_subpath(path: Path, parent: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(parent.resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def _module_in_dir(mod: Any, target_dir: Path) -> bool:
+    if mod is None:
+        return False
+    mod_file = getattr(mod, "__file__", None)
+    if isinstance(mod_file, (str, Path)) and _is_subpath(Path(mod_file), target_dir):
+        return True
+    mod_path = getattr(mod, "__path__", None)
+    if mod_path is not None:
+        try:
+            paths = list(mod_path)
+        except TypeError:
+            paths = []
+        for entry in paths:
+            if isinstance(entry, (str, Path)) and _is_subpath(Path(entry), target_dir):
+                return True
+    return False
+
+
+def _purge_script_modules(script_path: Path) -> dict[str, Any]:
+    """Evict non-rpkbin modules loaded from the setup script directory so reload/reset picks up edits."""
+    target_dir = script_path.parent.resolve()
+    evicted: dict[str, Any] = {}
+    for name, mod in list(sys.modules.items()):
+        if name in {"rpkbin", "__main__"} or name.startswith("rpkbin."):
+            continue
+        if _module_in_dir(mod, target_dir):
+            cached = getattr(mod, "__cached__", None)
+            if isinstance(cached, (str, Path)) and _is_subpath(Path(cached), target_dir):
+                try:
+                    Path(cached).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            evicted[name] = sys.modules.pop(name)
+    if evicted:
+        importlib.invalidate_caches()
+    return evicted
+
+
+def _merge_ranges(ranges: Iterable[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    ordered = sorted((lo, hi) for lo, hi in ranges if lo < hi)
+    if not ordered:
+        return ()
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi:
+            if hi > prev_hi:
+                merged[-1] = (prev_lo, hi)
+        else:
+            merged.append((lo, hi))
+    return tuple(merged)
+
+
+def _slice_ranges(
+    ranges: tuple[tuple[int, int], ...], start: int, end: int
+) -> list[int]:
+    if start >= end or not ranges:
+        return []
+    out: list[int] = []
+    offset = 0
+    for r_lo, r_hi in ranges:
+        span = r_hi - r_lo
+        r_end_off = offset + span
+        if r_end_off > start:
+            take_lo = r_lo + max(0, start - offset)
+            take_hi = r_lo + min(span, end - offset)
+            out.extend(range(take_lo, take_hi))
+            if r_end_off >= end:
+                break
+        offset = r_end_off
+    return out
+
+
+def _parse_jump_addr(jump: int | str, space_size: int) -> int:
+    if isinstance(jump, bool):
+        raise ValueError(f"memory_jump={jump!r}: must be an integer or address string")
+    if isinstance(jump, int):
+        addr = jump
+    elif isinstance(jump, str):
+        raw = jump.strip()
+        if not raw:
+            raise ValueError("memory_jump must not be empty")
+        try:
+            addr = int(raw, 0)
+        except ValueError as exc:
+            raise ValueError(f"Invalid memory_jump address: {jump!r}") from exc
+    else:
+        raise ValueError(f"memory_jump={jump!r}: must be an integer or address string")
+    if not 0 <= addr < space_size:
+        raise ValueError(f"memory_jump={addr} out of range [0, {space_size})")
+    return addr
 
 
 def relocate_breakpoints(
@@ -213,7 +332,7 @@ class _Program:
         include_paths: Iterable[str | Path] = (),
         defines: dict[str, int] | None = None,
         endian: str | None = None,
-        case_sensitive_names: bool = True,
+        case_sensitive_names: bool | None = None,
     ) -> None:
         self.script = script
         if preloaded is None:
@@ -222,7 +341,12 @@ class _Program:
             if self.is_bundle:
                 self.image = Assembly.load(self.mcu, str(path))
             else:
-                text = path.read_text(encoding="utf-8-sig")
+                try:
+                    text = _read_source_file(
+                        path, self.mcu._dialect.source_encodings
+                    )
+                except (OSError, UnicodeError) as error:
+                    raise LoadError(f"path={str(path)!r}: {error}") from error
                 self.image = assemble(
                     self.mcu,
                     text,
@@ -261,6 +385,13 @@ class _Program:
                 self.pc_digits,
                 (program_space.cell_bits + 3) // 4,
             )
+            addr_to_lines: dict[int, list[tuple[str, int]]] = {}
+            for fname, static_rows in self.rows.items():
+                for srow in static_rows:
+                    line_num = srow["line"]
+                    for addr in srow["addresses"]:
+                        addr_to_lines.setdefault(addr, []).append((fname, line_num))
+            self.addr_to_lines = addr_to_lines
         else:
             self.registers = preloaded.registers
             self.spaces = preloaded.spaces
@@ -271,6 +402,7 @@ class _Program:
             self.sources = preloaded.sources
             self.main = preloaded.main
             self.rows = preloaded.rows
+            self.addr_to_lines = preloaded.addr_to_lines
 
     def run_setup(self, script: Path | None) -> None:
         if script is not None:
@@ -318,7 +450,14 @@ class DebugSession:
         include_paths: Iterable[str | Path] = (),
         defines: dict[str, int] | None = None,
         endian: str | None = None,
-        case_sensitive_names: bool = True,
+        case_sensitive_names: bool | None = None,
+        memory_space: str | None = None,
+        memory_filter: str = "",
+        hide_uninit: bool = False,
+        memory_page_size: int = _DEFAULT_MEMORY_PAGE_SIZE,
+        thread_selector: str | None = None,
+        program_id: str | None = None,
+        max_steps: int = 50000,
     ) -> None:
         if type(max_history) is not int or max_history < 0:
             raise ValueError("max_history must be a non-negative integer")
@@ -328,9 +467,34 @@ class DebugSession:
         if defines is not None and not isinstance(defines, dict):
             raise UsageError(f"defines={defines!r}: expected dict[str, int] or None")
         defines_copy = dict(defines) if defines is not None else None
-        if type(case_sensitive_names) is not bool:
+        if case_sensitive_names is not None and type(case_sensitive_names) is not bool:
             raise UsageError(
-                f"case_sensitive_names={case_sensitive_names!r}: expected bool"
+                f"case_sensitive_names={case_sensitive_names!r}: expected bool or None"
+            )
+        if memory_space is not None and not isinstance(memory_space, str):
+            raise UsageError(f"memory_space={memory_space!r}: expected str or None")
+        if not isinstance(memory_filter, str):
+            raise UsageError(f"memory_filter={memory_filter!r}: expected str")
+        if type(hide_uninit) is not bool:
+            raise ValueError("hide_uninit must be a boolean")
+        if (
+            type(memory_page_size) is not int
+            or not (1 <= memory_page_size <= _MAX_MEMORY_PAGE_SIZE)
+        ):
+            raise ValueError(
+                f"memory_page_size must be an integer between 1 and {_MAX_MEMORY_PAGE_SIZE}"
+            )
+        if type(max_steps) is not int or max_steps < 1:
+            raise ValueError("max_steps must be a positive integer")
+        if program_id is not None and (
+            not isinstance(program_id, str) or not program_id.strip()
+        ):
+            raise UsageError(f"program_id={program_id!r}: expected non-empty str or None")
+        if thread_selector is not None and (
+            not isinstance(thread_selector, str) or not thread_selector.strip()
+        ):
+            raise UsageError(
+                f"thread_selector={thread_selector!r}: expected non-empty str or None"
             )
         self.mcu_path = Path(mcu_path).expanduser().resolve()
         self.asm_path = Path(asm_path).expanduser().resolve()
@@ -339,7 +503,7 @@ class DebugSession:
             include_paths_tuple
             or (defines_copy is not None and bool(defines_copy))
             or endian is not None
-            or not case_sensitive_names
+            or case_sensitive_names is False
         ):
             raise UsageError(
                 "include_paths, defines, endian, and case_sensitive_names require ASM input"
@@ -349,6 +513,7 @@ class DebugSession:
         self._endian = endian
         self._case_sensitive_names = case_sensitive_names
         self.max_history = max_history
+        self.max_steps = max_steps
         self._mnemonics = {
             name.casefold(): kind
             for kind, names in (("call", call_mnemonics), ("return", return_mnemonics))
@@ -360,9 +525,16 @@ class DebugSession:
         self._error: str | None = None
         self._last_stop_reason = "ready"
         self._last_detail: dict[str, Any] = {}
-        self._memory_space: str | None = None
-        self._memory_filter = ""
-        self._hide_uninit = False
+        self._memory_space: str | None = memory_space
+        self._memory_filter = memory_filter
+        self._hide_uninit = hide_uninit
+        self._memory_page = 0
+        self._memory_page_size = memory_page_size
+        self._pending_memory_jump: int | str | None = None
+        self._thread_selector = thread_selector.strip() if thread_selector else None
+        self._program_id = program_id.strip() if program_id else None
+        self._files_version = 1
+        self._client_files_version: int | None = None
         self._filter_cache: tuple[str, int, list[int] | None, list[str]] | None = None
         self._snapshot_error: str | None = None
         self._program = _Program(
@@ -374,10 +546,16 @@ class DebugSession:
             endian=self._endian,
             case_sensitive_names=self._case_sensitive_names,
         )
+        if self._thread_selector is not None:
+            self._validate_thread_selector(self._thread_selector, self._program)
         self._changed_regs: dict[str, int] = {}
         self._changed_fields: set[str] = set()
         self._changed_mem: set[tuple[str, int]] = set()
         self._last_mem_aliases: dict[str, tuple[bool, int | None]] = {}
+        self._step_epoch: int = 0
+        self._dev_diff_epoch: int = -1
+        self._last_rendered_dev_cells: dict[tuple[str, int], int | None] = {}
+        self._dev_changed_in_epoch: set[tuple[str, int]] = set()
         self._check_snapshot()
         self._last_mem_aliases = self._snapshot_mem_aliases()
 
@@ -427,11 +605,6 @@ class DebugSession:
         if self._snapshot_error is not None:
             self._history.clear()
 
-    def _remember(self) -> None:
-        snapshot = self._snapshot()
-        if snapshot is not None:
-            self._history.append(snapshot)
-
     def _declared_kind_lookup(self):
         lookup = getattr(self.sim, "instruction_kind", None)
         if callable(lookup) and self._program.info.has_instruction_kinds:
@@ -460,15 +633,47 @@ class DebugSession:
         self._last_stop_reason = result.stop_reason
         self._last_detail = dict(result.detail)
 
-    def _mem_alias_value(
-        self, info: Any, ranges: tuple[tuple[int, int], ...], sim: Simulator | None = None
-    ) -> tuple[bool, int | None]:
-        if not any(r_lo <= info.lo and info.hi <= r_hi for r_lo, r_hi in ranges):
-            return False, None
+    @contextmanager
+    def client_files_version(self, version: int | None):
+        prev = self._client_files_version
+        self._client_files_version = version
         try:
-            return True, (sim or self.sim).read(info.name)
+            yield
+        finally:
+            self._client_files_version = prev
+
+    def _effective_thread_selector(self) -> str | None:
+        return self._thread_selector or self._program.info.thread_selector
+
+    def _validate_thread_selector(self, selector: str, program: _Program) -> None:
+        parts = selector.split(".")
+        alias = program.aliases.get(parts[0])
+        if alias is not None:
+            parts = alias.split(".") + parts[1:]
+        meta = program.registers.get(parts[0]) if parts else None
+        if meta is None or meta.is_pc:
+            raise UsageError(
+                f"thread_selector={selector!r}: must be a declared non-PC register or register.field"
+            )
+        program.sim.read(selector)
+
+    def _mem_alias_value(
+        self,
+        info: Any,
+        dev_ranges: tuple[tuple[int, int], ...] = (),
+        sim: Simulator | None = None,
+    ) -> tuple[bool, int | None, bool]:
+        active_sim = sim or self.sim
+        is_device = any(d_lo < info.hi and info.lo < d_hi for d_lo, d_hi in dev_ranges)
+        is_init = (not is_device) and all(
+            active_sim._initialized[info.space][info.lo : info.hi]
+        )
+        if not is_init and not is_device:
+            return False, None, False
+        try:
+            return True, active_sim.read(info.name), is_device
         except StateAccessError:
-            return False, None
+            return False, None, is_device
 
     def _snapshot_mem_aliases(
         self, program: _Program | None = None
@@ -477,15 +682,26 @@ class DebugSession:
         aliases = sim.mem_aliases
         if not aliases:
             return {}
-        ranges_by_space: dict[str, tuple[tuple[int, int], ...]] = {}
+        dev_ranges_by_space: dict[str, tuple[tuple[int, int], ...]] = {}
         snap: dict[str, tuple[bool, int | None]] = {}
         for name, info in aliases.items():
-            ranges = ranges_by_space.get(info.space)
-            if ranges is None:
-                ranges = sim.initialized_ranges(info.space)
-                ranges_by_space[info.space] = ranges
-            snap[name] = self._mem_alias_value(info, ranges, sim=sim)
+            dev_ranges = dev_ranges_by_space.get(info.space)
+            if dev_ranges is None:
+                dev_ranges = sim.device_ranges(info.space)
+                dev_ranges_by_space[info.space] = dev_ranges
+            init, val, _is_dev = self._mem_alias_value(
+                info, dev_ranges, sim=sim
+            )
+            snap[name] = (init, val)
         return snap
+
+    def _peekable_device_ranges(self, space: str) -> tuple[tuple[int, int], ...]:
+        ranges = [
+            (entry["lo"], entry["hi"])
+            for entry in self.sim._devices
+            if entry["space"] == space and _device_has_peek(entry["obj"])
+        ]
+        return _merge_ranges(ranges) if ranges else ()
 
     def _capture_reg_values(self) -> dict[str, int]:
         return {name: self.sim.read(name) for name in self._program.registers}
@@ -494,13 +710,17 @@ class DebugSession:
         self,
         space: str,
         addr: int,
-        ranges_by_space: dict[str, tuple[tuple[int, int], ...]],
+        dev_ranges_by_space: dict[str, tuple[tuple[int, int], ...]] | None = None,
     ) -> tuple[bool, int | None]:
-        ranges = ranges_by_space.get(space)
-        if ranges is None:
-            ranges = tuple(self.sim.initialized_ranges(space))
-            ranges_by_space[space] = ranges
-        if not any(lo <= addr < hi for lo, hi in ranges):
+        if dev_ranges_by_space is not None:
+            dev_ranges = dev_ranges_by_space.get(space)
+            if dev_ranges is None:
+                dev_ranges = tuple(self.sim.device_ranges(space))
+                dev_ranges_by_space[space] = dev_ranges
+        else:
+            dev_ranges = tuple(self.sim.device_ranges(space))
+        is_dev = any(lo <= addr < hi for lo, hi in dev_ranges)
+        if not is_dev and not self.sim._initialized[space][addr]:
             return False, None
         try:
             return True, self.sim.state.mem[space][addr]
@@ -537,6 +757,7 @@ class DebugSession:
         self._changed_regs = {}
         self._changed_fields = set()
         self._changed_mem = set()
+        self._dev_changed_in_epoch.clear()
 
     def _finish_forward_action(
         self,
@@ -571,6 +792,7 @@ class DebugSession:
             )
             self._changed_mem = written_mem
             self._last_mem_aliases = pre_mem_aliases
+            self._step_epoch += 1
         else:
             self._clear_diffs()
             self._last_mem_aliases = self._snapshot_mem_aliases()
@@ -586,6 +808,10 @@ class DebugSession:
         pre_events = tuple(self._program.events)
         pre_snap = self._snapshot()
         self._program.turn_writes.clear()
+        selector = self._effective_thread_selector()
+        scoped_depth = depth is not None and selector is not None
+        origin_thread = self.sim.read(selector) if scoped_depth else None
+        origin_stepped = False
         reached_end = True
         for index in range(max_steps):
             pc = self.sim.state.pc
@@ -610,6 +836,7 @@ class DebugSession:
                     self._last_detail = {"id": point, "pc": pc}
                     reached_end = False
                     break
+            step_thread = self.sim.read(selector) if scoped_depth else None
             kind = self.kind_of(pc) if depth is not None else None
             try:
                 result = self.sim.step()
@@ -624,11 +851,24 @@ class DebugSession:
                 reached_end = False
                 break
             if depth is not None:
-                if result.instructions:
-                    depth += {"call": 1, "return": -1}.get(kind, 0)
-                if depth <= 0:
-                    reached_end = False
-                    break
+                if scoped_depth:
+                    if step_thread == origin_thread:
+                        origin_stepped = True
+                        if result.instructions:
+                            depth += {"call": 1, "return": -1}.get(kind, 0)
+                    if (
+                        origin_stepped
+                        and depth <= 0
+                        and self.sim.read(selector) == origin_thread
+                    ):
+                        reached_end = False
+                        break
+                else:
+                    if result.instructions:
+                        depth += {"call": 1, "return": -1}.get(kind, 0)
+                    if depth <= 0:
+                        reached_end = False
+                        break
         if reached_end:
             self._last_stop_reason = "max_steps"
         self._finish_forward_action(
@@ -699,9 +939,9 @@ class DebugSession:
             entry = self._history.pop()
             pre_regs = self._capture_reg_values()
             prev_mem_aliases = self._snapshot_mem_aliases()
-            pre_ranges: dict[str, tuple[tuple[int, int], ...]] = {}
+            pre_dev_ranges: dict[str, tuple[tuple[int, int], ...]] = {}
             pre_cells = {
-                key: self._cell_snapshot(*key, pre_ranges)
+                key: self._cell_snapshot(*key, pre_dev_ranges)
                 for key in entry.written_mem
             }
             try:
@@ -716,18 +956,24 @@ class DebugSession:
                 self._changed_regs, self._changed_fields = self._compute_reg_diffs(
                     pre_regs, include_pc=True
                 )
-                post_ranges: dict[str, tuple[tuple[int, int], ...]] = {}
+                post_dev_ranges: dict[str, tuple[tuple[int, int], ...]] = {}
                 self._changed_mem = {
                     key
                     for key in entry.written_mem
-                    if pre_cells[key] != self._cell_snapshot(*key, post_ranges)
+                    if pre_cells[key]
+                    != self._cell_snapshot(*key, post_dev_ranges)
                 }
                 self._last_mem_aliases = prev_mem_aliases
+                self._step_epoch += 1
                 self._last_stop_reason = "step_back"
                 self._last_detail = {}
         return self.get_state()
 
-    def continue_run(self, max_steps: int = 50000) -> dict[str, Any]:
+    def continue_run(self, max_steps: int | None = None) -> dict[str, Any]:
+        if max_steps is None:
+            max_steps = self.max_steps
+        if type(max_steps) is not int or max_steps < 1:
+            raise ValueError("max_steps must be a positive integer")
         self._error = None
         pre_regs = self._capture_reg_values()
         pre_mem_aliases = self._snapshot_mem_aliases()
@@ -773,8 +1019,12 @@ class DebugSession:
         return rows[line - 1]
 
     def run_to_cursor(
-        self, file: str, line: int, max_steps: int = 50000
+        self, file: str, line: int, max_steps: int | None = None
     ) -> dict[str, Any]:
+        if max_steps is None:
+            max_steps = self.max_steps
+        if type(max_steps) is not int or max_steps < 1:
+            raise ValueError("max_steps must be a positive integer")
         self._error = None
         file = file or self._program.main
         self._row(file, line)
@@ -838,6 +1088,7 @@ class DebugSession:
         )
         self._changed_mem = written_mem
         self._last_mem_aliases = prev_mem_aliases
+        self._step_epoch += 1
         if snapshot is not None:
             self._history.append(
                 _HistoryEntry(
@@ -940,8 +1191,11 @@ class DebugSession:
         breakpoints: dict[tuple[str, int], _Breakpoint],
         watchpoints: dict[int, tuple[str, str, str | None]],
     ) -> dict[str, Any]:
+        if self._thread_selector is not None:
+            self._validate_thread_selector(self._thread_selector, program)
         snapshot_error = self._probe_snapshot(program)
         last_mem_aliases = self._snapshot_mem_aliases(program)
+        files_changed = program.rows is not self._program.rows
         prev = (
             self._program,
             self._breakpoints,
@@ -953,6 +1207,11 @@ class DebugSession:
             set(self._changed_fields),
             set(self._changed_mem),
             self._last_mem_aliases,
+            self._step_epoch,
+            self._dev_diff_epoch,
+            dict(self._last_rendered_dev_cells),
+            set(self._dev_changed_in_epoch),
+            self._files_version,
             self._error,
             self._last_stop_reason,
             self._last_detail,
@@ -966,6 +1225,11 @@ class DebugSession:
             self._snapshot_error = snapshot_error
             self._clear_diffs()
             self._last_mem_aliases = last_mem_aliases
+            self._last_rendered_dev_cells = {}
+            self._dev_diff_epoch = -1
+            self._step_epoch += 1
+            if files_changed:
+                self._files_version += 1
             self._error = None
             self._last_stop_reason = "ready"
             self._last_detail = {}
@@ -982,6 +1246,11 @@ class DebugSession:
                 self._changed_fields,
                 self._changed_mem,
                 self._last_mem_aliases,
+                self._step_epoch,
+                self._dev_diff_epoch,
+                self._last_rendered_dev_cells,
+                self._dev_changed_in_epoch,
+                self._files_version,
                 self._error,
                 self._last_stop_reason,
                 self._last_detail,
@@ -1006,9 +1275,13 @@ class DebugSession:
             self._check_snapshot()
             self._clear_diffs()
             self._last_mem_aliases = self._snapshot_mem_aliases()
+            self._last_rendered_dev_cells = {}
+            self._dev_diff_epoch = -1
+            self._step_epoch += 1
             self._last_stop_reason = "ready"
             self._last_detail = {}
             return self.get_state()
+        evicted = _purge_script_modules(self.script_path)
         try:
             program = _Program(
                 self.mcu_path,
@@ -1025,13 +1298,22 @@ class DebugSession:
             watchpoints = self._reinstall_watchpoints(program)
             return self._activate_program(program, breakpoints, watchpoints)
         except MCUDefinitionError as error:
+            for key, mod in evicted.items():
+                sys.modules.setdefault(key, mod)
             self._error = f"MCUDefinitionError: {error}"
             return self.get_state()
         except Exception as error:
+            for key, mod in evicted.items():
+                sys.modules.setdefault(key, mod)
             self._error = str(error)
             return self.get_state()
 
     def reload(self) -> dict[str, Any]:
+        evicted = (
+            _purge_script_modules(self.script_path)
+            if self.script_path is not None
+            else {}
+        )
         try:
             program = _Program(
                 self.mcu_path,
@@ -1062,51 +1344,122 @@ class DebugSession:
             watchpoints = self._reinstall_watchpoints(program)
             return self._activate_program(program, breakpoints, watchpoints)
         except MCUDefinitionError as error:
+            for key, mod in evicted.items():
+                sys.modules.setdefault(key, mod)
             self._error = f"MCUDefinitionError: {error}"
             return self.get_state()
         except Exception as error:
+            for key, mod in evicted.items():
+                sys.modules.setdefault(key, mod)
             self._error = str(error)
             return self.get_state()
+
+    def _resolve_memory_space(self, requested: str | None = None) -> str:
+        spaces = self._program.spaces
+        candidate = self._memory_space if requested is None else requested
+        if candidate and candidate in spaces:
+            return candidate
+        cands = [
+            s
+            for s, m in spaces.items()
+            if s != self._program.program_space and m.access == "rw"
+        ]
+        return cands[0] if cands else self._program.program_space
 
     def set_memory_view(
         self,
         memory_space: str | None = None,
         memory_filter: str | None = None,
         hide_uninit: bool | None = None,
+        *,
+        memory_page: int | None = None,
+        memory_page_size: int | None = None,
+        memory_jump: int | str | None = None,
     ) -> None:
+        if memory_space is not None and not isinstance(memory_space, str):
+            raise ValueError("memory_space must be a string")
+        if memory_filter is not None and not isinstance(memory_filter, str):
+            raise ValueError("memory_filter must be a string")
+        if hide_uninit is not None and not isinstance(hide_uninit, bool):
+            raise ValueError("hide_uninit must be a boolean")
+        if memory_page is not None and (type(memory_page) is not int or memory_page < 0):
+            raise ValueError("memory_page must be a non-negative integer")
+        if memory_page_size is not None and (
+            type(memory_page_size) is not int
+            or not (1 <= memory_page_size <= _MAX_MEMORY_PAGE_SIZE)
+        ):
+            raise ValueError(
+                f"memory_page_size must be an integer between 1 and {_MAX_MEMORY_PAGE_SIZE}"
+            )
+        if memory_jump is not None:
+            target_space = self._resolve_memory_space(memory_space)
+            _parse_jump_addr(memory_jump, self._program.spaces[target_space].size)
+
+        view_changed = (
+            (memory_space is not None and memory_space != self._memory_space)
+            or (memory_filter is not None and memory_filter != self._memory_filter)
+            or (hide_uninit is not None and hide_uninit != self._hide_uninit)
+        )
         if memory_space is not None:
             self._memory_space = memory_space
         if memory_filter is not None:
             self._memory_filter = memory_filter
         if hide_uninit is not None:
-            if not isinstance(hide_uninit, bool):
-                raise ValueError("hide_uninit must be a boolean")
             self._hide_uninit = hide_uninit
+        if memory_page_size is not None:
+            self._memory_page_size = memory_page_size
+        if memory_page is not None:
+            self._memory_page = memory_page
+        elif view_changed and memory_jump is None:
+            self._memory_page = 0
+        if memory_jump is not None:
+            self._pending_memory_jump = memory_jump
 
     def view_state(
         self,
         memory_space: str | None = None,
         memory_filter: str | None = None,
         hide_uninit: bool | None = None,
+        *,
+        memory_page: int | None = None,
+        memory_page_size: int | None = None,
+        memory_jump: int | str | None = None,
+        files_version: int | None = None,
     ) -> dict[str, Any]:
         saved = (
             self._memory_space,
             self._memory_filter,
             self._hide_uninit,
+            self._memory_page,
+            self._memory_page_size,
+            self._pending_memory_jump,
             self._filter_cache,
+            self._dev_diff_epoch,
+            dict(self._last_rendered_dev_cells),
+            set(self._dev_changed_in_epoch),
         )
         try:
             return self.get_state(
                 memory_space=memory_space,
                 memory_filter=memory_filter,
                 hide_uninit=hide_uninit,
+                memory_page=memory_page,
+                memory_page_size=memory_page_size,
+                memory_jump=memory_jump,
+                files_version=files_version,
             )
         finally:
             (
                 self._memory_space,
                 self._memory_filter,
                 self._hide_uninit,
+                self._memory_page,
+                self._memory_page_size,
+                self._pending_memory_jump,
                 self._filter_cache,
+                self._dev_diff_epoch,
+                self._last_rendered_dev_cells,
+                self._dev_changed_in_epoch,
             ) = saved
 
     def get_state(
@@ -1114,8 +1467,21 @@ class DebugSession:
         memory_space: str | None = None,
         memory_filter: str | None = None,
         hide_uninit: bool | None = None,
+        *,
+        memory_page: int | None = None,
+        memory_page_size: int | None = None,
+        memory_jump: int | str | None = None,
+        include_files: bool = True,
+        files_version: int | None = None,
     ) -> dict[str, Any]:
-        self.set_memory_view(memory_space, memory_filter, hide_uninit)
+        self.set_memory_view(
+            memory_space,
+            memory_filter,
+            hide_uninit,
+            memory_page=memory_page,
+            memory_page_size=memory_page_size,
+            memory_jump=memory_jump,
+        )
         pc = self.sim.state.pc
         program = self._program
         pc_digits = program.pc_digits
@@ -1152,24 +1518,34 @@ class DebugSession:
                 f"{k}={_format_summary_int(v)}" for k, v in values.items()
             )
 
-        # Files and lines (built from precomputed static templates)
-        files_data: dict[str, list[dict[str, Any]]] = {}
-        for fname, static_rows in program.rows.items():
-            rows = []
-            for srow in static_rows:
-                line_idx = srow["line"]
-                key = (fname, line_idx)
-                point = self._breakpoints.get(key)
-                bp_cond = (point.condition or "") if point is not None else None
-                is_pc = pc in srow["addresses"]
-                rows.append(
-                    {
-                        **srow,
-                        "bp_cond": bp_cond,
-                        "is_pc": is_pc,
-                    }
-                )
-            files_data[fname] = rows
+        breakpoints_list = [
+            {"file": fname, "line": line_no, "condition": pt.condition or ""}
+            for (fname, line_no), pt in self._breakpoints.items()
+        ]
+        pc_lines = [[fname, line_no] for fname, line_no in program.addr_to_lines.get(pc, ())]
+        eff_fv = self._client_files_version if files_version is None else files_version
+        send_files = include_files and (eff_fv is None or eff_fv != self._files_version)
+
+        # Files and lines (built from precomputed static templates only when needed)
+        files_data: dict[str, list[dict[str, Any]]] | None = None
+        if send_files:
+            files_data = {}
+            for fname, static_rows in program.rows.items():
+                rows = []
+                for srow in static_rows:
+                    line_idx = srow["line"]
+                    key = (fname, line_idx)
+                    point = self._breakpoints.get(key)
+                    bp_cond = (point.condition or "") if point is not None else None
+                    is_pc = pc in srow["addresses"]
+                    rows.append(
+                        {
+                            **srow,
+                            "bp_cond": bp_cond,
+                            "is_pc": is_pc,
+                        }
+                    )
+                files_data[fname] = rows
 
         # Registers
         changed_regs = self._changed_regs
@@ -1220,16 +1596,8 @@ class DebugSession:
 
         # Memory
         spaces = list(program.spaces.keys())
-        if self._memory_space and self._memory_space in program.spaces:
-            cur_space = self._memory_space
-        else:
-            cands = [
-                s
-                for s, m in program.spaces.items()
-                if s != program.program_space and m.access == "rw"
-            ]
-            cur_space = cands[0] if cands else program.program_space
-            self._memory_space = cur_space
+        cur_space = self._resolve_memory_space()
+        self._memory_space = cur_space
 
         smeta = program.spaces[cur_space]
         s_size = smeta.size
@@ -1255,44 +1623,168 @@ class DebugSession:
                 filter_errors,
             )
 
-        target_addrs = cached_addrs if cached_addrs is not None else range(s_size)
+        dev_ranges = tuple(self.sim.device_ranges(cur_space))
+        if self._hide_uninit:
+            cur_ranges = tuple(self.sim.initialized_ranges(cur_space))
+            peekable_dev_ranges = (
+                self._peekable_device_ranges(cur_space) if dev_ranges else ()
+            )
+            visible_ranges = _merge_ranges((*cur_ranges, *peekable_dev_ranges))
+        else:
+            cur_ranges = ()
+            visible_ranges = ((0, s_size),) if s_size > 0 else ()
+
+        visible_addrs: list[int] | None = None
+        if cached_addrs is not None:
+            if self._hide_uninit:
+                visible_addrs = []
+                r_idx = 0
+                r_len = len(visible_ranges)
+                for a in cached_addrs:
+                    while r_idx < r_len and visible_ranges[r_idx][1] <= a:
+                        r_idx += 1
+                    if r_idx < r_len and visible_ranges[r_idx][0] <= a:
+                        visible_addrs.append(a)
+            else:
+                visible_addrs = cached_addrs
+            total_cells = len(visible_addrs)
+        else:
+            total_cells = sum(r_hi - r_lo for r_lo, r_hi in visible_ranges)
+
+        pending_jump = self._pending_memory_jump
+        self._pending_memory_jump = None
+        jump_addr = (
+            _parse_jump_addr(pending_jump, s_size)
+            if pending_jump is not None
+            else None
+        )
+
+        page_size = self._memory_page_size
+        if total_cells <= _LARGE_SPACE_THRESHOLD:
+            truncated = False
+            total_pages = 1
+            page = 0
+            self._memory_page = 0
+            window_start = 0
+            window_end = total_cells
+        else:
+            truncated = True
+            total_pages = (total_cells + page_size - 1) // page_size
+            if jump_addr is not None:
+                if visible_addrs is not None:
+                    idx = bisect_left(visible_addrs, jump_addr)
+                    if idx >= total_cells:
+                        idx = total_cells - 1
+                else:
+                    idx = total_cells - 1
+                    offset = 0
+                    for r_lo, r_hi in visible_ranges:
+                        if jump_addr < r_lo:
+                            idx = offset
+                            break
+                        if jump_addr < r_hi:
+                            idx = offset + (jump_addr - r_lo)
+                            break
+                        offset += r_hi - r_lo
+                self._memory_page = idx // page_size
+            page = max(0, min(self._memory_page, total_pages - 1))
+            self._memory_page = page
+            window_start = page * page_size
+            window_end = min(total_cells, window_start + page_size)
+
+        if visible_addrs is not None:
+            target_addrs: Iterable[int] = visible_addrs[window_start:window_end]
+        elif len(visible_ranges) == 1:
+            r_lo, _ = visible_ranges[0]
+            target_addrs = range(r_lo + window_start, r_lo + window_end)
+        else:
+            target_addrs = _slice_ranges(visible_ranges, window_start, window_end)
 
         cells = []
-        cur_ranges = tuple(self.sim.initialized_ranges(cur_space))
-        ranges = iter(cur_ranges)
+        ranges = iter(cur_ranges) if self._hide_uninit else None
+        d_ranges = iter(dev_ranges)
         end_of_space = (s_size, s_size)
-        lo, hi = next(ranges, end_of_space)
+        lo, hi = next(ranges, end_of_space) if ranges is not None else end_of_space
+        d_lo, d_hi = next(d_ranges, end_of_space)
+        initialized_flags = self.sim._initialized[cur_space]
+        if self._dev_diff_epoch != self._step_epoch:
+            self._dev_changed_in_epoch = set()
+            self._dev_diff_epoch = self._step_epoch
+        new_rendered_dev: dict[tuple[str, int], int | None] = {}
         # Both the displayed addresses and the simulator ranges are ordered.
         for a in target_addrs:
-            while a >= hi:
-                lo, hi = next(ranges, end_of_space)
-            init = lo <= a
-            if self._hide_uninit and not init:
-                continue
-            try:
-                val = self.sim.state.mem[cur_space][a]
-            except StateAccessError:
-                val = None  # Public peek is unavailable for device-owned cells.
-            if init and val is not None:
-                cell_fields = _formatted_int_fields(val, s_cell_bits)
+            if ranges is not None:
+                while a >= hi:
+                    lo, hi = next(ranges, end_of_space)
+                in_init = lo <= a
             else:
-                cell_fields = {
-                    "value": _json_decimal(val)[0] if val is not None else None,
-                    "hex": "--",
-                    "unsigned": None,
-                    "unsigned_str": None,
-                    "signed": None,
-                    "signed_str": None,
-                }
-            cells.append(
-                {
-                    "addr": a,
-                    "addr_hex": f"0x{a:0{s_addr_digits}x}",
-                    "initialized": init,
-                    **cell_fields,
-                    "changed": (cur_space, a) in mem_writes,
-                }
-            )
+                in_init = bool(initialized_flags[a])
+            while a >= d_hi:
+                d_lo, d_hi = next(d_ranges, end_of_space)
+            is_dev = d_lo <= a
+            if is_dev:
+                try:
+                    val = self.sim.state.mem[cur_space][a]
+                except StateAccessError:
+                    val = None
+                key = (cur_space, a)
+                new_rendered_dev[key] = val
+                if (
+                    key in self._last_rendered_dev_cells
+                    and self._last_rendered_dev_cells[key] != val
+                ):
+                    self._dev_changed_in_epoch.add(key)
+                changed = key in mem_writes or key in self._dev_changed_in_epoch
+                if val is not None:
+                    init = True
+                    cell_fields = _formatted_int_fields(val, s_cell_bits)
+                else:
+                    init = False
+                    cell_fields = {
+                        "value": None,
+                        "hex": "--",
+                        "unsigned": None,
+                        "unsigned_str": None,
+                        "signed": None,
+                        "signed_str": None,
+                    }
+                cells.append(
+                    {
+                        "addr": a,
+                        "addr_hex": f"0x{a:0{s_addr_digits}x}",
+                        "initialized": init,
+                        "device": True,
+                        **cell_fields,
+                        "changed": changed,
+                    }
+                )
+            else:
+                init = in_init
+                try:
+                    val = self.sim.state.mem[cur_space][a]
+                except StateAccessError:
+                    val = None
+                if init and val is not None:
+                    cell_fields = _formatted_int_fields(val, s_cell_bits)
+                else:
+                    cell_fields = {
+                        "value": _json_decimal(val)[0] if val is not None else None,
+                        "hex": "--",
+                        "unsigned": None,
+                        "unsigned_str": None,
+                        "signed": None,
+                        "signed_str": None,
+                    }
+                cells.append(
+                    {
+                        "addr": a,
+                        "addr_hex": f"0x{a:0{s_addr_digits}x}",
+                        "initialized": init,
+                        **cell_fields,
+                        "changed": (cur_space, a) in mem_writes,
+                    }
+                )
+        self._last_rendered_dev_cells = new_rendered_dev
 
         # Register aliases
         aliases_data = []
@@ -1312,15 +1804,17 @@ class DebugSession:
         mem_aliases_data = []
         sim_mem_aliases = self.sim.mem_aliases
         if sim_mem_aliases:
-            ranges_by_space: dict[str, tuple[tuple[int, int], ...]] = {
-                cur_space: cur_ranges
+            dev_ranges_by_space: dict[str, tuple[tuple[int, int], ...]] = {
+                cur_space: dev_ranges
             }
             for name, info in sim_mem_aliases.items():
-                space_ranges = ranges_by_space.get(info.space)
-                if space_ranges is None:
-                    space_ranges = tuple(self.sim.initialized_ranges(info.space))
-                    ranges_by_space[info.space] = space_ranges
-                init, val = self._mem_alias_value(info, space_ranges)
+                space_dev_ranges = dev_ranges_by_space.get(info.space)
+                if space_dev_ranges is None:
+                    space_dev_ranges = tuple(self.sim.device_ranges(info.space))
+                    dev_ranges_by_space[info.space] = space_dev_ranges
+                init, val, is_dev = self._mem_alias_value(
+                    info, space_dev_ranges
+                )
                 prev = self._last_mem_aliases.get(name)
                 changed = prev is not None and prev != (init, val)
                 if init and val is not None:
@@ -1334,21 +1828,22 @@ class DebugSession:
                         "signed": None,
                         "signed_str": None,
                     }
-                mem_aliases_data.append(
-                    {
-                        "name": info.name,
-                        "target": info.target,
-                        "space": info.space,
-                        "lo": info.lo,
-                        "hi": info.hi,
-                        "endian": info.endian,
-                        "bit_order": info.bit_order,
-                        "bits": info.bits,
-                        "initialized": init,
-                        **ma_fields,
-                        "changed": changed,
-                    }
-                )
+                ma_item: dict[str, Any] = {
+                    "name": info.name,
+                    "target": info.target,
+                    "space": info.space,
+                    "lo": info.lo,
+                    "hi": info.hi,
+                    "endian": info.endian,
+                    "bit_order": info.bit_order,
+                    "bits": info.bits,
+                    "initialized": init,
+                    **ma_fields,
+                    "changed": changed,
+                }
+                if is_dev:
+                    ma_item["device"] = True
+                mem_aliases_data.append(ma_item)
 
         constants_data: dict[str, int | None] = {}
         constants_display: dict[str, dict[str, str | None]] = {}
@@ -1389,29 +1884,40 @@ class DebugSession:
                 }
             )
 
-        return {
-            "status": {
-                "stop_reason": self._last_stop_reason,
-                "error": self._error,
-                "detail": detail,
-                "cycle": self.sim.cycle,
-                "steps": self.sim.steps_total,
-                "instructions": self.sim.instructions_total,
-                "pc": pc,
-                "pc_hex": pc_hex,
-                "can_step_back": bool(self._history),
-                "step_back_reason": self._snapshot_error
-                or ("Snapshot history is disabled." if not self.max_history else None),
-                "can_step_depth": self._step_depth_reason() is None,
-                "step_depth_reason": self._step_depth_reason(),
-                "active_file": active_file,
-                "active_file_path": active_file
-                if program.is_bundle
-                else str(self.asm_path.parent / active_file),
-                "program_path": str(self.asm_path),
-                "active_line": active_line,
-            },
-            "files": files_data,
+        status_dict: dict[str, Any] = {
+            "stop_reason": self._last_stop_reason,
+            "error": self._error,
+            "detail": detail,
+            "cycle": self.sim.cycle,
+            "steps": self.sim.steps_total,
+            "instructions": self.sim.instructions_total,
+            "pc": pc,
+            "pc_hex": pc_hex,
+            "can_step_back": bool(self._history),
+            "step_back_reason": self._snapshot_error
+            or ("Snapshot history is disabled." if not self.max_history else None),
+            "can_step_depth": self._step_depth_reason() is None,
+            "step_depth_reason": self._step_depth_reason(),
+            "active_file": active_file,
+            "active_file_path": active_file
+            if program.is_bundle
+            else str(self.asm_path.parent / active_file),
+            "program_path": str(self.asm_path),
+            "active_line": active_line,
+            "files_version": self._files_version,
+            "storage_key": self._program_id
+            or (program.main if program.is_bundle else str(self.asm_path)),
+            "max_steps": self.max_steps,
+        }
+        if (selector := self._effective_thread_selector()) is not None:
+            status_dict["thread_selector"] = selector
+            status_dict["thread_id"] = self.sim.read(selector)
+
+        result: dict[str, Any] = {
+            "status": status_dict,
+            "files_unchanged": not send_files,
+            "breakpoints": breakpoints_list,
+            "pc_lines": pc_lines,
             "registers": registers,
             "aliases": aliases_data,
             "mem_aliases": mem_aliases_data,
@@ -1425,7 +1931,20 @@ class DebugSession:
                 "spaces": spaces,
                 "current_space": cur_space,
                 "cells": cells,
+                "filter": self._memory_filter,
+                "hide_uninit": self._hide_uninit,
+                "space_size": s_size,
+                "truncated": truncated,
+                "total_cells": total_cells,
+                "page": page,
+                "page_size": page_size,
+                "total_pages": total_pages,
+                "window_start": window_start,
+                "window_end": window_end,
                 "filter_errors": list(filter_errors),
             },
             "trace": trace,
         }
+        if files_data is not None:
+            result["files"] = files_data
+        return result

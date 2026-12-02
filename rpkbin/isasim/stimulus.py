@@ -80,6 +80,9 @@ class Device:
     def read(self, addr: int, now: int) -> int:
         raise NotImplementedError
 
+    def peek(self, addr: int, now: int) -> int | None:
+        raise NotImplementedError
+
     def write(self, addr: int, value: int, now: int) -> None:
         raise NotImplementedError
 

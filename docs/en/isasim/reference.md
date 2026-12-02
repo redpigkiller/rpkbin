@@ -6,11 +6,12 @@ Complete technical specification for `rpkbin.isasim`: `MCU`, `Assembly`, `Simula
 
 ## Public Package API
 
-`from rpkbin.isasim import ...` exports these **31** names (`__all__`):
+`from rpkbin.isasim import ...` exports these **32** names (`__all__`):
 
 ```python
 from rpkbin.isasim import (
     MCU,
+    AssemblerDialect,
     Assembly,
     AssemblyError,
     DebugError,
@@ -67,6 +68,7 @@ mcu = load_mcu(path: str | os.PathLike[str])
 | :--- | :--- | :--- |
 | `aliases` | `Mapping[str, str]` | Read-only proxy of declared register/field aliases in declaration order. |
 | `mem_aliases` | `Mapping[str, MemAliasInfo]` | Read-only proxy of declared memory aliases in declaration order. |
+| `assembler_dialect` | `AssemblerDialect` | Declared opt-in assembler dialect configuration and defaults. |
 
 ### Object Functions
 
@@ -77,7 +79,9 @@ mcu = load_mcu(path: str | os.PathLike[str])
 | `alias(name, target)` | Bind `name` (not starting with `"_"`) to an existing non-PC register or `reg.field`. |
 | `mem_alias(name, target, *, endian=None, bit_order=None)` | Declare a named memory alias for a cell, bit, bit-slice, or half-open cell range. |
 | `irq_line(name)` | Declare an external interrupt line. |
-| `instr(pattern, *, syntax, cycles, name=None, operands=None, overrides=None, kind=None)` | Decorator registering an instruction encoding (`kind`: `None`, `"call"`, or `"return"`). |
+| `dialect(dialect=None, **kwargs)` | Configure opt-in `AssemblerDialect` syntax/encoding options and MCU-level defaults. |
+| `pseudo(syntax, expansion, *, operands=None)` | Declare an assembly-only 1-to-1 or 1-to-N pseudo-instruction expansion. |
+| `instr(pattern, *, syntax, cycles, name=None, operands=None, overrides=None, kind=None)` | Decorator registering an instruction encoding (`syntax`: `str` or non-empty `Sequence[str]`, canonical first; `kind`: `None`, `"call"`, or `"return"`). |
 | `interrupt_check(fn)` | Decorator registering the single step-boundary checker `fn(st) -> (event_name, cycles) \| None`. |
 | `on_undefined_opcode(action, *, nop_cells=None, nop_cycles=None)` | Policy for undefined opcodes: `"stop"` or `"nop"` (requires `nop_cells >= 1`, `nop_cycles >= 0`). |
 | `on_out_of_range(action, *, read_value=None)` | Policy for out-of-range memory accesses: `"stop"` or `"ignore"` (requires integer `read_value`). |
@@ -108,7 +112,17 @@ mcu = load_mcu(path: str | os.PathLike[str])
 ### Syntax
 
 ```python
-op = Operand(signed=False, relative=None, names=None, range=None)
+op = Operand(
+    signed=False,
+    relative=None,
+    names=None,
+    range=None,
+    scale=1,
+    bias=0,
+    fixed=None,
+    ignored=False,
+)
+dialect = AssemblerDialect(...)
 image = assemble(
     mcu,
     source,
@@ -117,16 +131,16 @@ image = assemble(
     include_paths=(),
     defines=None,
     endian=None,
-    case_sensitive_names=True,
+    case_sensitive_names=None,
 )
-image = Assembly(mcu, source, *, filename="<string>", include_paths=(), defines=None, endian=None, case_sensitive_names=True)
-image = Assembly.from_external(mcu, *, cells, sources, main_key, records=(), symbols=None, constants=None, case_sensitive_names=True)
+image = Assembly(mcu, source, *, filename="<string>", include_paths=(), defines=None, endian=None, case_sensitive_names=None)
+image = Assembly.from_external(mcu, *, cells, sources, main_key, records=(), symbols=None, constants=None, case_sensitive_names=None)
 image = Assembly.load(mcu, path)
 ```
 
 ### Description
 
-`assemble()` returns an `Assembly` without executing instruction callbacks. Each placeholder letter in `MCU.instr(..., syntax=...)` must appear once with explicit non-whitespace delimiters between adjacent operands (`OP {a}, {b}` or `OP r{a}, r{b}`). See the [Assembler guide](assembler.md) for directives, preprocessing, and bundle validation.
+`assemble()` returns an `Assembly` without executing instruction callbacks. Each pattern letter placeholder in `MCU.instr(..., syntax=...)` must appear once in each syntax entry with explicit non-whitespace delimiters between adjacent operands (`OP {a}, {b}` or `OP r{a}, r{b}`). `Operand` also supports `scale`/`bias`, zero-width `fixed`/`ignored` fields, and relaxed many-to-one `names`. See the [Assembler guide](assembler.md) for `AssemblerDialect`, `MCU.pseudo()`, directives, preprocessing, and bundle validation.
 
 ### `Assembly` Properties and Object Functions
 
@@ -140,7 +154,7 @@ image = Assembly.load(mcu, path)
 | `records()` | `tuple[SourceRecord, ...]` | Emitted `SourceRecord(addr, file, line, cells, is_instruction)` items in listing order. |
 | `listing()` | `str` | Formatted address, cell hex, `file:line`, and source text. |
 | `save(path)` | `None` | Write UTF-8 `.isa.json` bundle (LF newlines). |
-| `Assembly.from_external(mcu, *, cells, sources, main_key, records=(), symbols=None, constants=None, case_sensitive_names=True)` | `Assembly` | Validate external cells, sources, `SourceRecord` entries, symbols, and constants into an `"isasim-external-1"` bundle. |
+| `Assembly.from_external(mcu, *, cells, sources, main_key, records=(), symbols=None, constants=None, case_sensitive_names=None)` | `Assembly` | Validate external cells, sources, `SourceRecord` entries, symbols, and constants into an `"isasim-external-1"` bundle. |
 | `Assembly.load(mcu, path)` | `Assembly` | Validate hashes, ISA fingerprint, and rebuilt cells from a bundle (`isasim-assembly-1`, `isasim-assembly-2`, or `isasim-external-1`). |
 | `repr(image)` | `str` | `Assembly('<filename>', cells=<n>, symbols=<n>)`. |
 
@@ -495,9 +509,9 @@ half_carry: 1
 
 ```bash
 rpk-isasim [-h] [-V] COMMAND ...
-rpk-isasim assemble MCU.py SOURCE.asm [-o OUTPUT] [--listing LISTING] [-I DIR]... [-D NAME[=VAL]]... [--endian {little,big}] [--case-insensitive]
-rpk-isasim run MCU.py [PROGRAM] --max-steps N [--format {hex,bin,asm,image}] [--space NAME] [--order {big,little}] [--base N] [--symbols FILE] [--script FILE] [--trace-reads] [-I DIR]... [-D NAME[=VAL]]... [--endian {little,big}] [--case-insensitive] [--max-cycles N] [--stuck-window N] [--stuck-ignore NAME]... [--trace FILE] [--trace-format {text,jsonl}]
-rpk-isasim repl MCU.py [PROGRAM] [--format {hex,bin,asm,image}] [--space NAME] [--order {big,little}] [--base N] [--symbols FILE] [--script FILE] [--trace-reads] [-I DIR]... [-D NAME[=VAL]]... [--endian {little,big}] [--case-insensitive]
+rpk-isasim assemble MCU.py SOURCE.asm [-o OUTPUT] [--listing LISTING] [-I DIR]... [-D NAME[=VAL]]... [--endian {little,big}] [--case-insensitive | --case-sensitive]
+rpk-isasim run MCU.py [PROGRAM] --max-steps N [--format {hex,bin,asm,image}] [--space NAME] [--order {big,little}] [--base N] [--symbols FILE] [--script FILE] [--trace-reads] [-I DIR]... [-D NAME[=VAL]]... [--endian {little,big}] [--case-insensitive | --case-sensitive] [--max-cycles N] [--stuck-window N] [--stuck-ignore NAME]... [--trace FILE] [--trace-format {text,jsonl}]
+rpk-isasim repl MCU.py [PROGRAM] [--format {hex,bin,asm,image}] [--space NAME] [--order {big,little}] [--base N] [--symbols FILE] [--script FILE] [--trace-reads] [-I DIR]... [-D NAME[=VAL]]... [--endian {little,big}] [--case-insensitive | --case-sensitive]
 ```
 
 ```python
@@ -513,7 +527,7 @@ rc = main(argv: list[str] | None = None) -> int
 - `run`: executes `PROGRAM` (or script-loaded state) until halt or stop condition and prints `RESULT stop_reason=... steps=... instructions=... cycles=... pc=...`.
 - `repl`: starts an interactive line debugger on stdin/stdout after loading `PROGRAM` and running any `--script` `setup(sim)` hook.
 
-Auto-detection checks `.asm` (`asm`) and `.isa.json` (`image`) suffixes; HEX and BIN files require explicit `--format`, and BIN also requires `--base`. ASM and image inputs reject `--space`, `--base`, `--order`, and `--symbols`. `-I`, `-D`, `--endian`, and `--case-insensitive` require ASM input on `run` and `repl`.
+Auto-detection checks `.asm` (`asm`) and `.isa.json` (`image`) suffixes; HEX and BIN files require explicit `--format`, and BIN also requires `--base`. ASM and image inputs reject `--space`, `--base`, `--order`, and `--symbols`. `-I`, `-D`, `--endian`, `--case-insensitive`, and `--case-sensitive` require ASM input on `run` and `repl`.
 
 ### Examples
 
@@ -545,8 +559,9 @@ python -m rpkbin.isasim 0.3.0
 | `--listing LISTING` | `-` | `None` | `assemble` | Write formatted listing file. |
 | `-I DIR`, `--include-dir DIR` | `-` | `[]` | `assemble`, `run`/`repl` (ASM) | Repeatable include search directory. |
 | `-D NAME[=VAL]` | `-` | `[]` | `assemble`, `run`/`repl` (ASM) | Repeatable integer constant (`NAME` sets `1`; `VAL` accepts decimal/`0x`/`0b`/`0o` literals such as `-0x2`, not expressions). |
-| `--endian {little,big}` | `-` | `None` | `assemble`, `run`/`repl` (ASM) | Byte order for multi-byte `.dw` values on 8-bit program spaces. |
-| `--case-insensitive` | `-` | `False` | `assemble`, `run`/`repl` (ASM) | Treat labels, constants, and named operands case-insensitively. |
+| `--endian {little,big}` | `-` | `None` (uses `MCU` dialect default) | `assemble`, `run`/`repl` (ASM) | Byte order for multi-byte `.dw` values on 8-bit program spaces. |
+| `--case-insensitive` | `-` | `False` | `assemble`, `run`/`repl` (ASM) | Treat labels, constants, and named operands case-insensitively (overrides `MCU` dialect default). |
+| `--case-sensitive` | `-` | `False` | `assemble`, `run`/`repl` (ASM) | Treat labels, constants, and named operands case-sensitively (overrides `MCU` dialect default). |
 | `--format {hex,bin,asm,image}` | `-` | auto for `.asm`/`.isa.json` | `run`, `repl` | Explicit program input format. |
 | `--space NAME` | `-` | program space | `run`, `repl` | Target memory space for `hex` / `bin` loading. |
 | `--order {big,little}` | `-` | `None` | `run`, `repl` | Byte order for multi-byte cells (`cell_bits > 8`). |

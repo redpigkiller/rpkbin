@@ -28,6 +28,7 @@
     --reg-height: 48%;
     --ui-font-size: 12px;
     --asm-font-size: 12px;
+    --asm-row-height: 26px;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
@@ -525,6 +526,7 @@
     scrollbar-color: #42454a #1e1e1e;
     user-select: text;
     position: relative;
+    contain: layout style;
   }
   ::-webkit-scrollbar {
     width: 6px;
@@ -553,6 +555,14 @@
   }
   #asmTable td {
     border-bottom: none;
+  }
+  #asmTable tbody tr.asm-row {
+    height: var(--asm-row-height);
+  }
+  #asmTable tbody tr.vscroll-spacer td {
+    padding: 0;
+    border: none;
+    background: transparent;
   }
   #asmTable th.source-col,
   #asmTable td.source-col {
@@ -710,11 +720,15 @@
     color: var(--bp-cond);
   }
   .line-num {
-    width: 3.8ch;
-    min-width: 3.8ch;
+    width: var(--line-num-ch, 3.8ch);
+    min-width: var(--line-num-ch, 3.8ch);
     text-align: center;
     color: #8b949e;
     user-select: none;
+  }
+  #asmTable .line-num {
+    width: var(--line-num-ch, 3.8ch);
+    min-width: var(--line-num-ch, 3.8ch);
   }
   tr.pc-row .line-num {
     color: #a8b3c2;
@@ -1040,7 +1054,44 @@
     font-family: var(--mono);
     font-size: 11px;
   }
-  input[type="text"], select {
+  .mem-pager-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 4px 10px;
+    background: #202124;
+    border-bottom: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .mem-pager-info {
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .mem-pager-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .dev-badge {
+    display: inline-block;
+    margin-left: 4px;
+    padding: 0 4px;
+    border-radius: 3px;
+    background: rgba(88, 166, 255, 0.14);
+    border: 1px solid rgba(88, 166, 255, 0.35);
+    color: #79c0ff;
+    font-family: var(--mono);
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 1.4;
+    vertical-align: middle;
+    letter-spacing: 0.3px;
+  }
+  input[type="text"], input[type="number"], select {
     background: #1b1b1c;
     color: #fff;
     border: 1px solid #3e3e42;
@@ -1049,7 +1100,7 @@
     font-family: var(--mono);
     font-size: 12px;
   }
-  input[type="text"]:focus, select:focus {
+  input[type="text"]:focus, input[type="number"]:focus, select:focus {
     outline: none;
     border-color: var(--accent);
   }
@@ -1347,6 +1398,7 @@
     z-index: 2;
   }
   input[type="text"]:focus-visible,
+  input[type="number"]:focus-visible,
   select:focus-visible {
     outline: 2px solid #4fc1ff;
     outline-offset: 0;
@@ -1514,6 +1566,11 @@
           <button type="button" id="regTipOn" onclick="setRegHoverTip(true)">On</button>
         </div>
       </div>
+      <div class="set-row">
+        <label for="maxStepsInput">Run Max Steps</label>
+        <input type="number" id="maxStepsInput" min="1" step="10000" value="50000"
+               style="width:96px;" onchange="setRunMaxSteps(this.value)">
+      </div>
       <div style="display:flex; justify-content:flex-end; border-top:1px solid #38383c; padding-top:6px;">
         <button type="button" class="mini-btn" onclick="resetUiSettings()">Reset Defaults</button>
       </div>
@@ -1640,13 +1697,28 @@
       <div id="panelMem" role="tabpanel" aria-labelledby="tabMem" style="display:flex; flex-direction:column; flex:1; overflow:hidden;">
         <div class="filter-bar">
           <label for="spaceSelect" style="font-size:11px; color:var(--muted);">Space:</label>
-          <select id="spaceSelect" aria-label="Memory space" onchange="fetchState()"></select>
-          <input type="text" id="memFilter" aria-label="Filter memory addresses" placeholder="Filter: 0x04, 0x10..0x17" data-tooltip="Address filter (e.g. 0x04, 0x10..0x17, 0x20:4)" oninput="debouncedFetchState()" onchange="fetchState()" style="flex:1 1 110px; min-width:110px;">
+          <select id="spaceSelect" aria-label="Memory space" onchange="memCurrentPage = 0; fetchState()"></select>
+          <input type="text" id="memFilter" aria-label="Filter memory addresses" placeholder="Filter: 0x04, 0x10..0x17" data-tooltip="Address filter (e.g. 0x04, 0x10..0x17, 0x20:4)" oninput="onMemFilterInput()" onchange="onMemFilterChange()" style="flex:1 1 110px; min-width:110px;">
           <label style="font-size:11px; display:inline-flex; align-items:center; gap:4px; cursor:pointer; color:var(--muted);" title="Hide memory cells that have not been written/initialized yet">
-            <input type="checkbox" id="hideUninit" checked onchange="fetchState()"> Hide Uninitialized
+            <input type="checkbox" id="hideUninit" checked onchange="memCurrentPage = 0; fetchState()"> Hide Uninitialized
           </label>
         </div>
         <div id="memFilterError" class="filter-error-hint" role="status" hidden></div>
+        <div id="memPagerBar" class="mem-pager-bar" hidden>
+          <span id="memPagerInfo" class="mem-pager-info"></span>
+          <div class="mem-pager-controls">
+            <button type="button" class="mini-btn" id="btnMemPrev" onclick="stepMemPage(-1)" title="Previous memory page" aria-label="Previous memory page">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
+            </button>
+            <button type="button" class="mini-btn" id="btnMemNext" onclick="stepMemPage(1)" title="Next memory page" aria-label="Next memory page">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+            </button>
+            <input type="text" id="memJumpInput" aria-label="Jump to memory address" placeholder="Jump 0x..." style="width:92px; height:24px; font-size:11px;" onkeydown="if (event.key === 'Enter') { event.preventDefault(); jumpMemAddr(); }">
+            <button type="button" class="mini-btn" id="btnMemJump" onclick="jumpMemAddr()" title="Jump to memory address" aria-label="Jump to memory address">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/><line x1="4" y1="12" x2="15" y2="12"/></svg>
+            </button>
+          </div>
+        </div>
         <div class="scroll-container">
           <table class="fixed-table">
             <colgroup id="memColGroup"></colgroup>
@@ -1809,6 +1881,26 @@ let stateFetchController = null;
 let modalOpenerEl = null;
 let condPopoverOpenerEl = null;
 const hiddenRegs = new Set();
+let cachedFiles = null;
+let cachedFilesVersion = null;
+let bpByFile = new Map();
+let pcLinesByFile = new Map();
+const VIRTUAL_ASM_THRESHOLD = 200;
+const ASM_OVERSCAN = 30;
+let asmRowHeight = 26;
+let asmLastRenderKey = '';
+let asmScrollRaf = null;
+let asmScrollPending = false;
+let memFilterSynced = false;
+let memFilterDirty = false;
+let memCurrentPage = 0;
+let pendingMemJump = null;
+let runMaxSteps = (() => {
+  const raw = localStorage.getItem('isasim_run_max_steps');
+  if (raw === null || raw === '') return null;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed >= 1 ? parsed : null;
+})();
 
 function clampRightWidth(px) {
   const maxW = Math.max(280, window.innerWidth - 260);
@@ -1854,6 +1946,9 @@ function updateStickyOffsets() {
 function applyUiSettings() {
   document.documentElement.style.setProperty('--asm-font-size', asmFontSize + 'px');
   document.documentElement.style.setProperty('--ui-font-size', uiFontSize + 'px');
+  asmRowHeight = Math.max(26, Math.ceil(asmFontSize * 1.4) + 6);
+  document.documentElement.style.setProperty('--asm-row-height', asmRowHeight + 'px');
+  asmLastRenderKey = '';
   document.getElementById('asmFontVal').innerText = asmFontSize + 'px';
   document.getElementById('uiFontVal').innerText = uiFontSize + 'px';
   const tb = document.getElementById('mainToolbar');
@@ -1872,7 +1967,10 @@ function applyUiSettings() {
   document.getElementById('regTipOff').classList.toggle('active', !regHoverTip);
   document.getElementById('regTipOn').classList.toggle('active', regHoverTip);
   if (!regHoverTip) hideRegHoverTooltip();
+  const msEl = document.getElementById('maxStepsInput');
+  if (msEl && runMaxSteps !== null) msEl.value = String(runMaxSteps);
   applySplitterSettings();
+  if (state) renderAsmWindow(true);
   requestAnimationFrame(updateStickyOffsets);
 }
 
@@ -1940,6 +2038,26 @@ function adjustFont(target, delta) {
   applyUiSettings();
 }
 
+function setRunMaxSteps(raw) {
+  const input = document.getElementById('maxStepsInput');
+  const trimmed = String(raw ?? '').trim();
+  const parsed = Number(trimmed);
+  if (!trimmed || !Number.isInteger(parsed) || parsed < 1) {
+    if (input) {
+      const fallback = runMaxSteps !== null
+        ? runMaxSteps
+        : (state && state.status && Number.isInteger(state.status.max_steps) && state.status.max_steps >= 1
+          ? state.status.max_steps
+          : 50000);
+      input.value = String(fallback);
+    }
+    return;
+  }
+  runMaxSteps = parsed;
+  localStorage.setItem('isasim_run_max_steps', String(parsed));
+  if (input) input.value = String(parsed);
+}
+
 function resetUiSettings() {
   asmFontSize = 12;
   uiFontSize = 12;
@@ -1953,6 +2071,10 @@ function resetUiSettings() {
   localStorage.removeItem('isasim_reg_tip');
   localStorage.removeItem('isasim_right_width');
   localStorage.removeItem('isasim_reg_height');
+  localStorage.removeItem('isasim_run_max_steps');
+  runMaxSteps = null;
+  const msEl = document.getElementById('maxStepsInput');
+  if (msEl) msEl.value = String(state?.status?.max_steps || 50000);
   applyUiSettings();
 }
 
@@ -2019,12 +2141,142 @@ function shouldSyncActiveFile(action, data, prevActiveFile, prevPc) {
   return data.status.active_file !== prevActiveFile || data.status.pc !== prevPc;
 }
 
+function mergeCachedFiles(data) {
+  if (!data || typeof data !== 'object') return;
+  if (data.files && typeof data.files === 'object') {
+    cachedFiles = data.files;
+    cachedFilesVersion = (data.status && data.status.files_version !== undefined)
+      ? data.status.files_version
+      : null;
+  } else if (data.files_unchanged && cachedFiles) {
+    data.files = cachedFiles;
+  }
+}
+
+function rebuildSourceOverlay(st) {
+  bpByFile = new Map();
+  pcLinesByFile = new Map();
+  if (!st) return;
+  if (Array.isArray(st.breakpoints)) {
+    for (const bp of st.breakpoints) {
+      if (!bp || !bp.file) continue;
+      let fileMap = bpByFile.get(bp.file);
+      if (!fileMap) {
+        fileMap = new Map();
+        bpByFile.set(bp.file, fileMap);
+      }
+      fileMap.set(bp.line, bp.condition ?? '');
+    }
+  } else if (st.files && typeof st.files === 'object') {
+    for (const [fname, rows] of Object.entries(st.files)) {
+      if (!Array.isArray(rows)) continue;
+      for (const r of rows) {
+        if (r && r.bp_cond !== null && r.bp_cond !== undefined) {
+          let fileMap = bpByFile.get(fname);
+          if (!fileMap) {
+            fileMap = new Map();
+            bpByFile.set(fname, fileMap);
+          }
+          fileMap.set(r.line, r.bp_cond);
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(st.pc_lines)) {
+    for (const entry of st.pc_lines) {
+      if (!Array.isArray(entry) || entry.length < 2) continue;
+      const [fname, line] = entry;
+      let lineSet = pcLinesByFile.get(fname);
+      if (!lineSet) {
+        lineSet = new Set();
+        pcLinesByFile.set(fname, lineSet);
+      }
+      lineSet.add(line);
+    }
+  } else if (st.files && typeof st.files === 'object') {
+    for (const [fname, rows] of Object.entries(st.files)) {
+      if (!Array.isArray(rows)) continue;
+      for (const r of rows) {
+        if (r && r.is_pc) {
+          let lineSet = pcLinesByFile.get(fname);
+          if (!lineSet) {
+            lineSet = new Set();
+            pcLinesByFile.set(fname, lineSet);
+          }
+          lineSet.add(r.line);
+        }
+      }
+    }
+  }
+}
+
+function getRowBpCond(file, row) {
+  if (!row) return null;
+  if (state && Array.isArray(state.breakpoints)) {
+    const fileMap = bpByFile.get(file);
+    return fileMap && fileMap.has(row.line) ? fileMap.get(row.line) : null;
+  }
+  const fileMap = bpByFile.get(file);
+  if (fileMap && fileMap.has(row.line)) return fileMap.get(row.line);
+  return row.bp_cond !== undefined ? row.bp_cond : null;
+}
+
+function isRowPc(file, row) {
+  if (!row) return false;
+  if (state && Array.isArray(state.pc_lines)) {
+    const lineSet = pcLinesByFile.get(file);
+    return Boolean(lineSet && lineSet.has(row.line));
+  }
+  const lineSet = pcLinesByFile.get(file);
+  if (lineSet) return lineSet.has(row.line);
+  return Boolean(row.is_pc);
+}
+
 function currentFilterPayload() {
-  return {
+  const payload = {
     space: document.getElementById('spaceSelect').value || null,
-    filter: document.getElementById('memFilter').value || '',
-    hide_uninit: document.getElementById('hideUninit').checked
+    hide_uninit: document.getElementById('hideUninit').checked,
+    mem_page: memCurrentPage
   };
+  if (memFilterDirty || memFilterSynced) {
+    payload.filter = document.getElementById('memFilter').value || '';
+  }
+  if (pendingMemJump !== null) {
+    payload.mem_jump = pendingMemJump;
+  }
+  return payload;
+}
+
+function onMemFilterInput() {
+  memFilterDirty = true;
+  memCurrentPage = 0;
+  debouncedFetchState();
+}
+
+function onMemFilterChange() {
+  memFilterDirty = true;
+  memCurrentPage = 0;
+  fetchState();
+}
+
+function stepMemPage(delta) {
+  const hasTotalPages = state && state.memory && Number.isInteger(state.memory.total_pages);
+  let nextPage = Math.max(0, memCurrentPage + delta);
+  if (hasTotalPages) {
+    nextPage = Math.min(Math.max(0, state.memory.total_pages - 1), nextPage);
+  }
+  if (nextPage === memCurrentPage && delta !== 0) return;
+  memCurrentPage = nextPage;
+  fetchState();
+}
+
+function jumpMemAddr() {
+  const inp = document.getElementById('memJumpInput');
+  const raw = inp ? inp.value.trim() : '';
+  if (!raw) return;
+  pendingMemJump = raw;
+  fetchState();
 }
 
 let memFilterTimer = null;
@@ -2051,15 +2303,23 @@ async function fetchState(opts = {}) {
     stateFetchController = new AbortController();
     signal = stateFetchController.signal;
   }
-  const { space, filter, hide_uninit } = currentFilterPayload();
+  const payload = currentFilterPayload();
   const params = new URLSearchParams();
-  if (space) params.set('space', space);
-  params.set('filter', filter);
-  params.set('hide_uninit', hide_uninit ? 'true' : 'false');
+  if (payload.space) params.set('space', payload.space);
+  if (Object.hasOwn(payload, 'filter')) params.set('filter', payload.filter);
+  params.set('hide_uninit', payload.hide_uninit ? 'true' : 'false');
+  params.set('mem_page', String(payload.mem_page ?? 0));
+  if (payload.mem_jump !== undefined && payload.mem_jump !== null) {
+    params.set('mem_jump', String(payload.mem_jump));
+  }
+  if (cachedFilesVersion !== null) {
+    params.set('files_version', String(cachedFilesVersion));
+  }
   try {
     const res = await fetch('/api/state?' + params.toString(), signal ? { signal } : undefined);
     if (epoch !== stateEpoch) return false;
     if (!res.ok) {
+      pendingMemJump = null;
       if (!opts.preserveError) {
         const detail = await readErrorDetail(res);
         if (epoch === stateEpoch) showErrorBanner('Error: ' + detail);
@@ -2068,6 +2328,7 @@ async function fetchState(opts = {}) {
     }
     const data = await res.json();
     if (epoch !== stateEpoch) return false;
+    mergeCachedFiles(data);
     if (opts.syncFileAction && shouldSyncActiveFile(opts.syncFileAction, data, opts.prevActiveFile, opts.prevPc)) {
       if (data.status && data.status.active_file && data.files && data.files[data.status.active_file]) {
         currentFile = data.status.active_file;
@@ -2078,8 +2339,11 @@ async function fetchState(opts = {}) {
     return true;
   } catch (err) {
     if (err && err.name === 'AbortError') return false;
-    if (epoch === stateEpoch && !opts.preserveError) {
-      showErrorBanner('Error: ' + (err && err.message ? err.message : String(err)));
+    if (epoch === stateEpoch) {
+      pendingMemJump = null;
+      if (!opts.preserveError) {
+        showErrorBanner('Error: ' + (err && err.message ? err.message : String(err)));
+      }
     }
     return false;
   }
@@ -2104,19 +2368,30 @@ async function act(action, payload = {}) {
   closeCondPopover(false);
   hideRegHoverTooltip();
   try {
+    const reqBody = { action, ...currentFilterPayload(), ...payload };
+    if (cachedFilesVersion !== null && action !== 'reload') {
+      reqBody.files_version = cachedFilesVersion;
+    }
+    if ((action === 'continue' || action === 'run_to_cursor') && !Object.hasOwn(payload, 'max_steps') && runMaxSteps !== null) {
+      reqBody.max_steps = runMaxSteps;
+    }
     const res = await fetch('/api/action', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Isasim-Token': debuggerToken },
-      body: JSON.stringify({ action, ...currentFilterPayload(), ...payload })
+      body: JSON.stringify(reqBody)
     });
     if (action === 'reset' || action === 'reload') {
       cycleOffset = 0;
       stepOffset = 0;
-      if (action === 'reload') highlightCache.clear();
+      if (action === 'reload') {
+        highlightCache.clear();
+        asmLastRenderKey = '';
+      }
     }
     if (res.ok) {
       const data = await res.json();
       if (epoch === stateEpoch) {
+        mergeCachedFiles(data);
         if (shouldSyncActiveFile(action, data, prevActiveFile, prevPc)) {
           if (data.status && data.status.active_file && data.files && data.files[data.status.active_file]) {
             currentFile = data.status.active_file;
@@ -2375,11 +2650,21 @@ function render(st) {
   notice.textContent = [st.status.step_depth_reason, st.status.step_back_reason].filter(Boolean).join(' ');
   notice.hidden = !notice.textContent;
 
+  const msEl = document.getElementById('maxStepsInput');
+  if (msEl) {
+    if (runMaxSteps === null && st.status && Number.isInteger(st.status.max_steps) && st.status.max_steps >= 1) {
+      msEl.value = String(st.status.max_steps);
+    } else if (runMaxSteps !== null) {
+      msEl.value = String(runMaxSteps);
+    }
+  }
+
   updateDynamicPlaceholders(st);
   renderWatchpoints();
 
-  const fnames = Object.keys(st.files);
-  if (!currentFile || !st.files[currentFile]) currentFile = st.status.active_file || fnames[0];
+  const filesObj = st.files || {};
+  const fnames = Object.keys(filesObj);
+  if (!currentFile || !filesObj[currentFile]) currentFile = st.status.active_file || fnames[0];
   const sourceSelect = document.getElementById('sourceSelect');
   sourceSelect.hidden = fnames.length <= 1;
   document.getElementById('fileNameText').hidden = !sourceSelect.hidden;
@@ -2400,6 +2685,7 @@ function render(st) {
   regOrder = regOrder.filter(n => incomingNames.includes(n));
   incomingNames.forEach(n => { if (!regOrder.includes(n)) regOrder.push(n); });
 
+  rebuildSourceOverlay(st);
   renderAsm();
   renderRegisterDropdown();
   renderRegisters();
@@ -2421,6 +2707,13 @@ function render(st) {
   const filterErrs = st.memory.filter_errors || [];
   const memFilterEl = document.getElementById('memFilter');
   const memFilterErrEl = document.getElementById('memFilterError');
+  if (!memFilterSynced && !memFilterDirty && st.memory && typeof st.memory.filter === 'string') {
+    if (memFilterEl) memFilterEl.value = st.memory.filter;
+    memFilterSynced = true;
+  }
+  memCurrentPage = Number.isInteger(st.memory?.page) ? st.memory.page : 0;
+  pendingMemJump = null;
+
   if (memFilterEl) {
     memFilterEl.classList.toggle('filter-invalid', filterErrs.length > 0);
     if (filterErrs.length > 0) memFilterEl.setAttribute('aria-invalid', 'true');
@@ -2431,6 +2724,33 @@ function render(st) {
     memFilterErrEl.textContent = filterErrs.length
       ? `Ignored invalid filter token(s): ${filterErrs.join(', ')}`
       : '';
+  }
+
+  const pagerBar = document.getElementById('memPagerBar');
+  const pagerInfo = document.getElementById('memPagerInfo');
+  const btnMemPrev = document.getElementById('btnMemPrev');
+  const btnMemNext = document.getElementById('btnMemNext');
+  if (pagerBar) {
+    const totalPages = st.memory && Number.isInteger(st.memory.total_pages) ? st.memory.total_pages : 1;
+    const showPager = Boolean(st.memory && (st.memory.truncated || totalPages > 1));
+    pagerBar.hidden = !showPager;
+    if (showPager) {
+      const page = memCurrentPage;
+      const totalCells = Number.isInteger(st.memory.total_cells)
+        ? st.memory.total_cells
+        : (st.memory.cells ? st.memory.cells.length : 0);
+      const startHex = st.memory.window_start_hex
+        || (st.memory.cells && st.memory.cells.length ? st.memory.cells[0].addr_hex : null);
+      const endHex = st.memory.window_end_hex
+        || (st.memory.cells && st.memory.cells.length ? st.memory.cells[st.memory.cells.length - 1].addr_hex : null);
+      if (pagerInfo) {
+        pagerInfo.textContent = (startHex && endHex)
+          ? `${startHex}..${endHex} (${page + 1}/${totalPages}, ${totalCells} cells)`
+          : `Page ${page + 1}/${totalPages} (${totalCells} cells)`;
+      }
+      if (btnMemPrev) btnMemPrev.disabled = page <= 0;
+      if (btnMemNext) btnMemNext.disabled = page >= totalPages - 1;
+    }
   }
 
   renderMemory();
@@ -2453,6 +2773,11 @@ function getRegSet() {
   return new Set(key ? key.split(',') : []);
 }
 
+function setHighlightCache(cacheKey, html) {
+  if (highlightCache.size >= 10000) highlightCache.clear();
+  highlightCache.set(cacheKey, html);
+}
+
 function highlightAsm(rawText, isInstr, regSet) {
   const cacheKey = (isInstr ? '1:' : '0:') + rawText;
   const cached = highlightCache.get(cacheKey);
@@ -2469,7 +2794,7 @@ function highlightAsm(rawText, isInstr, regSet) {
   const m = codePart.match(/^(\s*)([A-Za-z_][A-Za-z0-9_]*:)?(\s*)(.*)$/);
   if (!m) {
     const res = escapeHtml(codePart) + (commentPart ? `<span class="syn-comment">${escapeHtml(commentPart)}</span>` : '');
-    highlightCache.set(cacheKey, res);
+    setHighlightCache(cacheKey, res);
     return res;
   }
   const [, indent, label, midSpace, rest] = m;
@@ -2500,7 +2825,7 @@ function highlightAsm(rawText, isInstr, regSet) {
   if (commentPart) {
     out += `<span class="syn-comment">${escapeHtml(commentPart)}</span>`;
   }
-  highlightCache.set(cacheKey, out);
+  setHighlightCache(cacheKey, out);
   return out;
 }
 
@@ -2519,61 +2844,150 @@ function highlightOperands(text, regSet) {
   }).join('');
 }
 
+function buildAsmRowHtml(file, r, regSet) {
+  const bpCond = getRowBpCond(file, r);
+  const isPc = isRowPc(file, r);
+  let gutterHtml = '';
+  if (r.is_instr) {
+    const hasBp = bpCond !== null && bpCond !== undefined;
+    const isCond = Boolean(bpCond);
+    const circleCls = hasBp ? (isCond ? 'bp-circle cond' : 'bp-circle active') : 'bp-circle';
+    const bpTitle = hasBp ? (isCond ? `Conditional BP: ${bpCond} (click to remove)` : 'Breakpoint (click to remove)') : 'Click to toggle Breakpoint';
+    gutterHtml = `
+      <div class="gutter-box">
+        <button type="button" class="bp-btn" onclick="act('breakpoint', {file:currentFile, line:${r.line}})" title="${escapeAttr(bpTitle)}" aria-label="${escapeAttr(bpTitle)}">
+          <span class="${circleCls}"></span>
+        </button>
+        <button type="button" class="icon-btn ${isCond ? 'has-cond' : ''}" onclick="openCondPopover(event, ${r.line}, ${escapeAttr(JSON.stringify(bpCond || ''))})" title="Set conditional breakpoint (if)" aria-label="Set conditional breakpoint on line ${r.line}">
+          ${SVG_IF}
+        </button>
+      </div>
+    `;
+  }
+  const condBadge = bpCond
+    ? `<button type="button" class="cond-tag" onclick="openCondPopover(event, ${r.line}, ${escapeAttr(JSON.stringify(bpCond))})" data-tooltip="Click to edit condition: ${escapeAttr(bpCond)}" aria-label="Edit condition on line ${r.line}">if ${escapeHtml(bpCond)}</button>`
+    : '';
+  let pcCellHtml = r.addr_hex || '';
+  if (r.is_instr) {
+    const markerHtml = isPc
+      ? `<span class="pc-marker current" data-tip="Current PC (${r.addr_hex})">${SVG_PC_ARROW}</span>`
+      : `<button type="button" class="pc-marker set-btn" ondblclick="act('set_pc', {file:currentFile, line:${r.line}})" onkeydown="if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); act('set_pc', {file:currentFile, line:${r.line}}); }" data-tip="Double-click or Enter to set PC to ${r.addr_hex}" title="Double-click or press Enter to set PC to ${r.addr_hex}" aria-label="Set PC to ${escapeAttr(r.addr_hex)}">${SVG_PC_ARROW}</button>`;
+    pcCellHtml = `<span class="pc-addr-wrap"><span class="pc-slot">${markerHtml}</span><span>${r.addr_hex}</span></span>`;
+  }
+  return `
+    <tr class="asm-row${isPc ? ' pc-row' : ''}" id="row-${r.line}">
+      <td class="gutter-cell center-col">${gutterHtml}</td>
+      <td class="line-num center-col">${r.line}</td>
+      <td class="pc-addr center-col">${pcCellHtml}</td>
+      <td class="cells-hex">${r.cells_hex}</td>
+      <td class="source-col"><code>${highlightAsm(r.text, r.is_instr, regSet)}</code>${condBadge}</td>
+    </tr>
+  `;
+}
+
+function getAsmBpKey(file) {
+  const fileMap = bpByFile.get(file);
+  if (!fileMap || !fileMap.size) return '';
+  return Array.from(fileMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([ln, cond]) => `${ln}:${cond}`)
+    .join(',');
+}
+
+function renderAsmWindow(force = false) {
+  const tbody = document.getElementById('asmBody');
+  if (!tbody) return;
+  const file = currentFile || 'program.asm';
+  const rows = (state && state.files && state.files[currentFile]) || [];
+  const regSet = getRegSet();
+  const bpKey = getAsmBpKey(file);
+
+  if (rows.length <= VIRTUAL_ASM_THRESHOLD) {
+    const renderKey = `${file}|0|${rows.length}|${state?.status?.files_version ?? ''}|${state?.status?.pc ?? ''}|${bpKey}`;
+    if (!force && renderKey === asmLastRenderKey) return;
+    asmLastRenderKey = renderKey;
+    tbody.innerHTML = rows.map(r => buildAsmRowHtml(file, r, regSet)).join('');
+    return;
+  }
+
+  const scrollEl = document.getElementById('asmScroll');
+  const scrollTop = scrollEl ? (scrollEl.scrollTop || 0) : 0;
+  const viewH = scrollEl ? (scrollEl.clientHeight || 600) : 600;
+  const firstVisible = Math.floor(scrollTop / asmRowHeight);
+  const visibleCount = Math.ceil(viewH / asmRowHeight);
+  const startIdx = Math.max(0, firstVisible - ASM_OVERSCAN);
+  const endIdx = Math.min(rows.length, firstVisible + visibleCount + ASM_OVERSCAN);
+
+  const renderKey = `${file}|${startIdx}|${endIdx}|${state?.status?.files_version ?? ''}|${state?.status?.pc ?? ''}|${bpKey}`;
+  if (!force && renderKey === asmLastRenderKey) return;
+  asmLastRenderKey = renderKey;
+
+  const topPx = startIdx * asmRowHeight;
+  const bottomPx = Math.max(0, (rows.length - endIdx) * asmRowHeight);
+  const parts = [];
+  if (topPx > 0) {
+    parts.push(`<tr class="vscroll-spacer" aria-hidden="true"><td colspan="5" style="height:${topPx}px"></td></tr>`);
+  }
+  for (let i = startIdx; i < endIdx; i++) {
+    parts.push(buildAsmRowHtml(file, rows[i], regSet));
+  }
+  if (bottomPx > 0) {
+    parts.push(`<tr class="vscroll-spacer" aria-hidden="true"><td colspan="5" style="height:${bottomPx}px"></td></tr>`);
+  }
+  tbody.innerHTML = parts.join('');
+}
+
 function renderAsm() {
   const file = currentFile || 'program.asm';
   document.getElementById('sourceSelect').value = file;
   document.getElementById('fileNameText').innerText = file.split('/').pop();
-  document.getElementById('fileBadge').title = file === state.status.active_file
+  document.getElementById('fileBadge').title = (state && state.status && file === state.status.active_file)
     ? state.status.active_file_path : file;
-  const rows = (state && state.files[currentFile]) || [];
-  const regSet = getRegSet();
-  const tbody = document.getElementById('asmBody');
-  tbody.innerHTML = rows.map(r => {
-    let gutterHtml = '';
-    if (r.is_instr) {
-      const hasBp = r.bp_cond !== null;
-      const isCond = Boolean(r.bp_cond);
-      const circleCls = hasBp ? (isCond ? 'bp-circle cond' : 'bp-circle active') : 'bp-circle';
-      const bpTitle = hasBp ? (isCond ? `Conditional BP: ${r.bp_cond} (click to remove)` : 'Breakpoint (click to remove)') : 'Click to toggle Breakpoint';
-      gutterHtml = `
-        <div class="gutter-box">
-          <button type="button" class="bp-btn" onclick="act('breakpoint', {file:currentFile, line:${r.line}})" title="${escapeAttr(bpTitle)}" aria-label="${escapeAttr(bpTitle)}">
-            <span class="${circleCls}"></span>
-          </button>
-          <button type="button" class="icon-btn ${isCond ? 'has-cond' : ''}" onclick="openCondPopover(event, ${r.line}, ${escapeAttr(JSON.stringify(r.bp_cond || ''))})" title="Set conditional breakpoint (if)" aria-label="Set conditional breakpoint on line ${r.line}">
-            ${SVG_IF}
-          </button>
-        </div>
-      `;
-    }
-    const condBadge = r.bp_cond
-      ? `<button type="button" class="cond-tag" onclick="openCondPopover(event, ${r.line}, ${escapeAttr(JSON.stringify(r.bp_cond))})" data-tooltip="Click to edit condition: ${escapeAttr(r.bp_cond)}" aria-label="Edit condition on line ${r.line}">if ${escapeHtml(r.bp_cond)}</button>`
-      : '';
-    let pcCellHtml = r.addr_hex || '';
-    if (r.is_instr) {
-      const markerHtml = r.is_pc
-        ? `<span class="pc-marker current" data-tip="Current PC (${r.addr_hex})">${SVG_PC_ARROW}</span>`
-        : `<button type="button" class="pc-marker set-btn" ondblclick="act('set_pc', {file:currentFile, line:${r.line}})" onkeydown="if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); act('set_pc', {file:currentFile, line:${r.line}}); }" data-tip="Double-click or Enter to set PC to ${r.addr_hex}" title="Double-click or press Enter to set PC to ${r.addr_hex}" aria-label="Set PC to ${escapeAttr(r.addr_hex)}">${SVG_PC_ARROW}</button>`;
-      pcCellHtml = `<span class="pc-addr-wrap"><span class="pc-slot">${markerHtml}</span><span>${r.addr_hex}</span></span>`;
-    }
-    return `
-      <tr class="${r.is_pc ? 'pc-row' : ''}" id="row-${r.line}">
-        <td class="gutter-cell center-col">${gutterHtml}</td>
-        <td class="line-num center-col">${r.line}</td>
-        <td class="pc-addr center-col">${pcCellHtml}</td>
-        <td class="cells-hex">${r.cells_hex}</td>
-        <td class="source-col"><code>${highlightAsm(r.text, r.is_instr, regSet)}</code>${condBadge}</td>
-      </tr>
-    `;
-  }).join('');
+  const rows = (state && state.files && state.files[currentFile]) || [];
+  const asmTbl = document.getElementById('asmTable');
+  if (asmTbl && asmTbl.style && typeof asmTbl.style.setProperty === 'function') {
+    asmTbl.style.setProperty('--line-num-ch', Math.max(3.8, String(rows.length).length + 0.8) + 'ch');
+  }
 
+  const scrollEl = document.getElementById('asmScroll');
   const pcKey = state ? `${currentFile}:${state.status.pc}` : null;
-  if (pcKey !== lastScrolledPcKey) {
+  const pcChanged = pcKey !== lastScrolledPcKey;
+  if (pcChanged) {
     lastScrolledPcKey = pcKey;
-    const activeEl = tbody.querySelector('.pc-row');
+    if (rows.length > VIRTUAL_ASM_THRESHOLD && scrollEl) {
+      const pcIdx = rows.findIndex(r => isRowPc(file, r));
+      if (pcIdx >= 0) {
+        const viewH = scrollEl.clientHeight || 600;
+        const scrollTop = scrollEl.scrollTop || 0;
+        const rowTop = pcIdx * asmRowHeight;
+        if (rowTop < scrollTop || rowTop > scrollTop + viewH - asmRowHeight) {
+          scrollEl.scrollTop = Math.max(0, Math.round(rowTop - Math.max(0, (viewH - asmRowHeight) / 2)));
+        }
+      }
+    }
+  }
+
+  renderAsmWindow(true);
+
+  if (pcChanged && rows.length <= VIRTUAL_ASM_THRESHOLD) {
+    const tbody = document.getElementById('asmBody');
+    const activeEl = tbody ? tbody.querySelector('.pc-row') : null;
     if (activeEl) activeEl.scrollIntoView({ block: 'nearest' });
   }
   updateStickyOffsets();
+}
+
+const asmScrollEl = document.getElementById('asmScroll');
+if (asmScrollEl) {
+  asmScrollEl.addEventListener('scroll', () => {
+    if (asmScrollPending) return;
+    asmScrollPending = true;
+    asmScrollRaf = requestAnimationFrame(() => {
+      asmScrollPending = false;
+      asmScrollRaf = null;
+      renderAsmWindow(false);
+    });
+  });
 }
 
 // Delegated Floating Hover Tooltips
@@ -2712,15 +3126,29 @@ asmBodyEl.addEventListener('mouseout', e => {
 // Click Trace Row to Locate & Flash ASM Source Line (Feature A)
 let traceFlashTimer = null;
 function locateTraceLine(file, line) {
-  if (!line || !state || !Object.hasOwn(state.files, file)) return;
+  if (!line || !state || !state.files || !Object.hasOwn(state.files, file)) return;
   if (currentFile !== file) {
     currentFile = file;
     renderAsm();
   }
+  const rows = state.files[file] || [];
+  if (rows.length > VIRTUAL_ASM_THRESHOLD) {
+    const scrollEl = document.getElementById('asmScroll');
+    if (scrollEl) {
+      const viewH = scrollEl.clientHeight || 600;
+      const foundIdx = rows.findIndex(r => r.line === line);
+      const targetIdx = foundIdx >= 0 ? foundIdx : Math.max(0, line - 1);
+      const rowTop = targetIdx * asmRowHeight;
+      scrollEl.scrollTop = Math.max(0, Math.round(rowTop - Math.max(0, (viewH - asmRowHeight) / 2)));
+    }
+    renderAsmWindow(true);
+  }
   const rowEl = document.getElementById('row-' + line);
   if (!rowEl) return;
   const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  rowEl.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
+  if (rows.length <= VIRTUAL_ASM_THRESHOLD) {
+    rowEl.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
+  }
   rowEl.classList.remove('trace-flash-row');
   void rowEl.offsetWidth;
   rowEl.classList.add('trace-flash-row');
@@ -2792,8 +3220,10 @@ function clearCondPopover() {
 }
 
 function clearCondOnLine(line) {
-  const row = ((state && state.files[currentFile]) || []).find(x => x.line === line);
-  if (row && row.bp_cond) {
+  const file = currentFile || 'program.asm';
+  const row = ((state && state.files && state.files[file]) || []).find(x => x.line === line);
+  const bpCond = row ? getRowBpCond(file, row) : null;
+  if (bpCond) {
     act('breakpoint', { file: currentFile, line, condition: '' });
   }
 }
@@ -3149,7 +3579,8 @@ function renderRegAliases() {
 
 function initTrackedMemAliases(st) {
   if (memAliasLoaded) return;
-  const scope = (st && st.status && st.status.program_path)
+  const scope = (st && st.status && st.status.storage_key)
+    || (st && st.status && st.status.program_path)
     || (st && st.files && Object.keys(st.files)[0])
     || (st && st.status && st.status.active_file_path)
     || location.host
@@ -3492,13 +3923,15 @@ function renderMemAliases() {
         </tr>
       `;
     }
+    const isDevice = Boolean(item.device);
+    const devBadge = isDevice ? '<span class="dev-badge" title="Device-owned register">DEV</span>' : '';
     const hexRaw = (item.hex && item.hex !== '--') ? item.hex : null;
-    const hasVal = Boolean(item.initialized) && (
+    const hasVal = (Boolean(item.initialized) || (isDevice && item.value !== null && item.value !== undefined)) && (
       hexRaw !== null || (item.value !== null && item.value !== undefined)
     );
     const unsRaw = hasVal ? (item.unsigned_str ?? item.unsigned ?? item.value ?? null) : null;
     const sigRaw = hasVal ? (item.signed_str ?? item.signed ?? item.value ?? null) : null;
-    const hexDisp = hasVal ? (hexRaw ?? '--') : '--';
+    const hexDisp = hasVal ? (hexRaw ?? (item.value !== null && item.value !== undefined ? '0x' + Number(item.value).toString(16) : '--')) : '--';
     const unsDisp = unsRaw !== null && unsRaw !== undefined ? String(unsRaw) : '--';
     const sigDisp = sigRaw !== null && sigRaw !== undefined ? String(sigRaw) : '--';
     const hexEdit = hasVal && hexRaw !== null ? String(hexDisp) : '';
@@ -3513,16 +3946,25 @@ function renderMemAliases() {
       item.endian || null,
       item.bit_order || null
     ].filter(Boolean).join(' · ');
-    return `
-      <tr class="${rowCls}">
-        <td title="${escapeAttr(item.name)}">${changeMarker}<strong>${escapeHtml(item.name)}</strong></td>
-        <td title="${escapeAttr(metaTip)}"><span style="color:#9cdcfe;">${escapeHtml(item.target)}</span></td>
+    const valueCellsHtml = isDevice
+      ? (hasVal
+        ? [hexDisp, unsDisp, sigDisp].map(disp =>
+            `<td class="center-col" title="${escapeAttr(disp)} (device-owned read-only)">${escapeHtml(disp)}</td>`
+          ).join('')
+        : '<td class="center-col dim" title="Unavailable (device-owned cell)">--</td>'.repeat(3))
+      : `
         <td class="${cellCls}" tabindex="0" role="button" aria-label="Edit ${escapeAttr(item.name)} hex (${escapeAttr(hexDisp)})" data-target="${escapeAttr(item.name)}" data-val="${escapeAttr(hexEdit)}"
             ondblclick="startInlinePoke(this, this.dataset.target, this.dataset.val)" onkeydown="handleEditableCellKey(event, this, this.dataset.target, this.dataset.val)" title="${escapeAttr(hexDisp)} — Double-click or press Enter to edit">${escapeHtml(hexDisp)}</td>
         <td class="${cellCls}" tabindex="0" role="button" aria-label="Edit ${escapeAttr(item.name)} unsigned (${escapeAttr(unsDisp)})" data-target="${escapeAttr(item.name)}" data-val="${escapeAttr(unsEdit)}"
             ondblclick="startInlinePoke(this, this.dataset.target, this.dataset.val)" onkeydown="handleEditableCellKey(event, this, this.dataset.target, this.dataset.val)" title="${escapeAttr(unsDisp)} — Double-click or press Enter to edit">${escapeHtml(unsDisp)}</td>
         <td class="${cellCls}" tabindex="0" role="button" aria-label="Edit ${escapeAttr(item.name)} signed (${escapeAttr(sigDisp)})" data-target="${escapeAttr(item.name)}" data-val="${escapeAttr(sigEdit)}"
             ondblclick="startInlinePoke(this, this.dataset.target, this.dataset.val)" onkeydown="handleEditableCellKey(event, this, this.dataset.target, this.dataset.val)" title="${escapeAttr(sigDisp)} — Double-click or press Enter to edit">${escapeHtml(sigDisp)}</td>
+      `;
+    return `
+      <tr class="${rowCls}">
+        <td title="${escapeAttr(item.name)}">${changeMarker}<strong>${escapeHtml(item.name)}</strong></td>
+        <td title="${escapeAttr(metaTip)}"><span style="color:#9cdcfe;">${escapeHtml(item.target)}</span>${devBadge}</td>
+        ${valueCellsHtml}
         <td class="center-col">
           <button type="button" class="mini-btn" data-name="${escapeAttr(item.name)}"
                   onclick="untrackMemAlias(this.dataset.name)" title="Untrack ${escapeAttr(item.name)}" aria-label="Untrack ${escapeAttr(item.name)}">&times;</button>
@@ -3566,12 +4008,28 @@ function renderMemory() {
   }
   memBody.innerHTML = state.memory.cells.map(c => {
     const target = `${sp}[${c.addr_hex}]`;
+    const isDevice = Boolean(c.device);
+    const devBadge = isDevice ? '<span class="dev-badge" title="Device-owned register">DEV</span>' : '';
     const initCls = c.initialized ? 'editable center-col' : 'editable center-col dim';
     const uninitAttr = c.initialized ? '' : ' data-uninit="1"';
     const hasCellVal = c.value !== null || (c.initialized && typeof c.hex === 'string' && c.hex !== '--' && c.hex !== '');
     const unsRaw = c.unsigned_str ?? c.unsigned ?? null;
     const sigRaw = c.signed_str ?? c.signed ?? null;
     const cellsHtml = memCols.map(col => {
+      if (isDevice) {
+        if (c.value === null || c.value === undefined) {
+          return '<td class="center-col dim" title="Unavailable (device-owned cell)">--</td>';
+        }
+        let disp = '--';
+        if (col.key === 'hex') {
+          disp = (c.hex && c.hex !== '--') ? c.hex : ('0x' + Number(c.value).toString(16));
+        } else if (col.key === 'unsigned') {
+          disp = unsRaw !== null ? String(unsRaw) : String(c.value);
+        } else {
+          disp = sigRaw !== null ? String(sigRaw) : String(c.value);
+        }
+        return `<td class="center-col" title="${escapeAttr(disp)} (device-owned read-only)">${escapeHtml(disp)}</td>`;
+      }
       if (!hasCellVal && c.value === null) return '<td class="center-col dim" title="Unavailable (device-owned cell)">--</td>';
       if (col.key === 'hex') {
         const editVal = c.initialized ? c.hex : '0x0';
@@ -3593,7 +4051,7 @@ function renderMemory() {
     const changeMarker = c.changed ? '<span class="change-badge" title="Changed in last step" aria-label="Changed">Δ</span>' : '';
     return `
       <tr class="${c.changed ? 'changed-cell' : ''}">
-        <td class="pc-addr center-col">${changeMarker}${c.addr_hex}</td>
+        <td class="pc-addr center-col">${changeMarker}${c.addr_hex}${devBadge}</td>
         ${cellsHtml}
       </tr>
     `;
@@ -3608,7 +4066,7 @@ function renderTrace() {
     return;
   }
   traceBody.innerHTML = state.trace.map(t => {
-    const canJump = t.line && Object.hasOwn(state.files, t.file);
+    const canJump = t.line && state.files && Object.hasOwn(state.files, t.file);
     const rowAttrs = canJump
       ? `class="trace-row-clickable" tabindex="0" role="button" aria-label="Locate line ${t.line} in ${escapeAttr(t.file)}" onclick="locateTraceLine(${escapeAttr(JSON.stringify(t.file))}, ${t.line})" onkeydown="if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); locateTraceLine(${escapeAttr(JSON.stringify(t.file))}, ${t.line}); }" title="Click or press Enter to locate Line ${t.line} in ASM Source"`
       : '';

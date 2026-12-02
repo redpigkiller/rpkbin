@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from hmac import compare_digest
 import json
 from secrets import token_urlsafe
@@ -65,21 +66,92 @@ def _optional_str(value: Any, *, field: str, default: str | None = None) -> str 
     return value
 
 
+def _parse_loopback_host(host: str) -> str | None:
+    name, sep, port_str = host.partition(":")
+    if name not in _LOOPBACK_HOSTS:
+        return None
+    if not sep:
+        return name
+    if (
+        not port_str
+        or not port_str.isascii()
+        or not port_str.isdecimal()
+        or port_str.startswith("0")
+    ):
+        return None
+    port = int(port_str)
+    if not 1 <= port <= 65535:
+        return None
+    return name if port == 80 else f"{name}:{port_str}"
+
+
+def _optional_jump(value: Any, *, field: str) -> int | str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError(f"{field} must be an integer or address string")
+    if isinstance(value, str) and not value.strip():
+        raise ValueError(f"{field} must not be empty")
+    return value
+
+
+def _client_files_ctx(session: Any, files_version: int | None):
+    if files_version is None:
+        return nullcontext()
+    ctx_fn = getattr(type(session), "client_files_version", None)
+    if callable(ctx_fn):
+        return ctx_fn(session, files_version)
+    return nullcontext()
+
+
 def _exec(session: DebugSession, action: str, payload: dict[str, Any]) -> dict[str, Any]:
     memory_space = _optional_str(payload.get("space"), field="space")
     memory_filter = _optional_str(payload.get("filter"), field="filter")
     hide_uninit = _parse_bool(payload.get("hide_uninit"), field="hide_uninit")
+    files_version = (
+        _parse_int(payload["files_version"], field="files_version")
+        if payload.get("files_version") is not None
+        else None
+    )
+    mem_page = (
+        _parse_int(payload["mem_page"], field="mem_page")
+        if payload.get("mem_page") is not None
+        else None
+    )
+    if mem_page is not None and mem_page < 0:
+        raise ValueError("mem_page must be >= 0")
+    mem_page_size = (
+        _parse_int(payload["mem_page_size"], field="mem_page_size")
+        if payload.get("mem_page_size") is not None
+        else None
+    )
+    if mem_page_size is not None and mem_page_size < 1:
+        raise ValueError("mem_page_size must be >= 1")
+    mem_jump = _optional_jump(payload.get("mem_jump"), field="mem_jump")
+    max_steps = (
+        _parse_int(payload["max_steps"], field="max_steps")
+        if payload.get("max_steps") is not None
+        else None
+    )
+    if max_steps is not None and max_steps < 1:
+        raise ValueError("max_steps must be >= 1")
 
     method_name: str
     args: tuple[Any, ...]
     if action in _SIMPLE_ACTIONS:
-        method_name, args = _SIMPLE_ACTIONS[action], ()
+        method_name = _SIMPLE_ACTIONS[action]
+        args = (max_steps,) if action == "continue" and max_steps is not None else ()
     elif action in {"run_to_cursor", "set_pc"}:
         file = _optional_str(payload.get("file"), field="file", default="")
         if "line" not in payload:
             raise KeyError("line")
         line = _parse_int(payload["line"], field="line")
-        method_name, args = action, (file, line)
+        method_name = action
+        args = (
+            (file, line, max_steps)
+            if action == "run_to_cursor" and max_steps is not None
+            else (file, line)
+        )
     elif action == "poke":
         method_name, args = "poke", (payload["target"], payload["value"])
     elif action == "breakpoint":
@@ -98,12 +170,22 @@ def _exec(session: DebugSession, action: str, payload: dict[str, Any]) -> dict[s
     else:
         raise ValueError(f"Unknown action: {action}")
 
+    mv_kwargs: dict[str, Any] = {}
+    if mem_page is not None:
+        mv_kwargs["memory_page"] = mem_page
+    if mem_page_size is not None:
+        mv_kwargs["memory_page_size"] = mem_page_size
+    if mem_jump is not None:
+        mv_kwargs["memory_jump"] = mem_jump
+
     session.set_memory_view(
         memory_space=memory_space,
         memory_filter=memory_filter,
         hide_uninit=hide_uninit,
+        **mv_kwargs,
     )
-    return getattr(session, method_name)(*args)
+    with _client_files_ctx(session, files_version):
+        return getattr(session, method_name)(*args)
 
 
 def _state(session: DebugSession, query: dict[str, list[str]]) -> dict[str, Any]:
@@ -114,11 +196,27 @@ def _state(session: DebugSession, query: dict[str, list[str]]) -> dict[str, Any]
         return values[0] if values else None
 
     hide_uninit = _parse_bool(one("hide_uninit"), field="hide_uninit")
-    return session.view_state(
-        memory_space=one("space"),
-        memory_filter=one("filter"),
-        hide_uninit=hide_uninit,
-    )
+    extra_kwargs: dict[str, Any] = {}
+    files_version: int | None = None
+    if (raw_fv := one("files_version")) is not None:
+        files_version = _parse_int(raw_fv, field="files_version")
+        extra_kwargs["files_version"] = files_version
+    if (raw_page := one("mem_page")) is not None:
+        extra_kwargs["memory_page"] = _parse_int(raw_page, field="mem_page")
+    if (raw_page_size := one("mem_page_size")) is not None:
+        extra_kwargs["memory_page_size"] = _parse_int(
+            raw_page_size, field="mem_page_size"
+        )
+    if (raw_jump := one("mem_jump")) is not None:
+        extra_kwargs["memory_jump"] = raw_jump
+
+    with _client_files_ctx(session, files_version):
+        return session.view_state(
+            memory_space=one("space"),
+            memory_filter=one("filter"),
+            hide_uninit=hide_uninit,
+            **extra_kwargs,
+        )
 
 
 class DebuggerHTTPServer(ThreadingHTTPServer):
@@ -170,13 +268,10 @@ class DebuggerRequestHandler(BaseHTTPRequestHandler):
             return "Local requests only"
         hosts = self.headers.get_all("Host", [])
         host = hosts[0].lower() if len(hosts) == 1 else ""
-        expected = {f"{name}:{self.server.server_port}" for name in _LOOPBACK_HOSTS}
-        if self.server.server_port == 80:
-            expected.update(_LOOPBACK_HOSTS)
-        if host not in expected:
+        authority = _parse_loopback_host(host)
+        if authority is None:
             return "Invalid local Host"
         origins = self.headers.get_all("Origin", [])
-        authority = host.removesuffix(":80") if self.server.server_port == 80 else host
         if (origins or mutating) and origins != [f"http://{authority}"]:
             return "Same-origin requests only"
         if self.headers.get("Sec-Fetch-Site") == "cross-site":

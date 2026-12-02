@@ -18,6 +18,7 @@ from .errors import (
 from .events import Event, ReadRecord, RunResult, StuckReport, WriteRecord
 from .mcu import (
     MCU,
+    AssemblerDialect,
     FieldInfo,
     MCUDescription,
     MemAliasInfo,
@@ -32,6 +33,7 @@ from .stimulus import Device
 
 __all__ = [
     "MCU",
+    "AssemblerDialect",
     "Assembly",
     "AssemblyError",
     "DebugError",

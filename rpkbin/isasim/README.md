@@ -8,7 +8,7 @@ English documentation: [isasim Quickstart](../../docs/en/isasim/README.md) Â· ç¹
 
 ```python
 mcu = MCU(name)
-image = assemble(mcu, source, *, filename="<string>", include_paths=(), defines=None, endian=None, case_sensitive_names=True)
+image = assemble(mcu, source, *, filename="<string>", include_paths=(), defines=None, endian=None, case_sensitive_names=None)
 with Simulator(mcu, *, trace_reads=False, history=1000) as sim:
     sim.load_assembly(image)
     result = sim.run(max_steps=100)
@@ -22,7 +22,7 @@ rpk-isasim repl MCU.py [PROGRAM]
 
 ## Description
 
-- `MCU(name)` declares memory spaces, registers, bitfields, register aliases, memory aliases (`mem_alias`), IRQ lines, instruction patterns, and stop policies.
+- `MCU(name)` declares memory spaces, registers, bitfields, register aliases, memory aliases (`mem_alias`), IRQ lines, instruction patterns, pseudo-instructions (`pseudo`), assembler dialect defaults (`dialect` / `AssemblerDialect`), and stop policies.
 - `assemble(mcu, source, ...)` translates assembly source and included files into an `Assembly` bundle without executing instruction callbacks.
 - `Simulator(mcu, ...)` owns all mutable execution state, validates accesses through `State`, emits `Event` records, and closes any open trace file when used in a `with` block.
 - `rpk-isasim` (equivalent to `python -m rpkbin.isasim`) exposes `assemble`, `run`, and `repl` subcommands from the command line.

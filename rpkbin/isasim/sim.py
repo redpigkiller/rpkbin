@@ -28,10 +28,13 @@ from .loader import _Loaders
 from .mcu import MemAliasInfo, _parse_mem_alias
 from .snapshot import _Snapshots
 from .state import State, _int
-from .stimulus import _External
+from .stimulus import Device as _Device, _External
 
 if _TYPE_CHECKING:
     from .mcu import MCU, MCUDescription
+
+_COW_PAGE_SHIFT = 8
+_COW_PAGE_SIZE = 1 << _COW_PAGE_SHIFT
 
 
 def _reverse_bits(val: int, bits: int) -> int:
@@ -40,6 +43,35 @@ def _reverse_bits(val: int, bits: int) -> int:
         result = (result << 1) | (val & 1)
         val >>= 1
     return result
+
+
+def _zero_width_display(operand, values, letter):
+    value = operand.fixed if operand.fixed is not None else 0
+    values[letter] = value
+    if operand.names is None:
+        return None
+    if operand.fixed is not None:
+        for name, named_value in operand.names.items():
+            if named_value == value:
+                return name
+        return None
+    return next(iter(operand.names))
+
+
+def _format_syntax(
+    syntax: str, values: dict[str, int], names: dict[str, str]
+) -> str:
+    if not names:
+        return syntax.format(**values)
+    parts = []
+    for literal, field, fmt, conversion in _string.Formatter().parse(syntax):
+        parts.append(literal)
+        if field in names:
+            parts.append(names[field])
+        elif field is not None:
+            conversion = "" if conversion is None else f"!{conversion}"
+            parts.append(f"{{{field}{conversion}:{fmt}}}".format(**values))
+    return "".join(parts)
 
 
 class Simulator(_External, _Debug, _Snapshots, _Loaders):
@@ -78,6 +110,9 @@ class Simulator(_External, _Debug, _Snapshots, _Loaders):
         self._external_init()
         self._debug_init()
         self._mem_aliases: dict[str, MemAliasInfo] = dict(mcu._mem_aliases)
+        self._cow_mem_pages = None
+        self._cow_init_pages = None
+        self._cow_dirty: dict[str, set[int]] = {}
         self.reset()
 
     def __repr__(self) -> str:
@@ -117,8 +152,21 @@ class Simulator(_External, _Debug, _Snapshots, _Loaders):
         if self._running:
             raise UsageError("simulator is already running")
 
+    def _invalidate_cow(self, space: str | None = None) -> None:
+        if space is None:
+            self._cow_mem_pages = None
+            self._cow_init_pages = None
+            self._cow_dirty.clear()
+        elif self._cow_mem_pages is not None:
+            self._cow_dirty[space] = set(range(len(self._cow_mem_pages[space])))
+
+    def _mark_cow_dirty(self, space: str, addr: int) -> None:
+        if self._cow_mem_pages is not None:
+            self._cow_dirty[space].add(addr >> _COW_PAGE_SHIFT)
+
     def reset(self) -> None:
         self._require_idle()
+        self._invalidate_cow()
         self._registers = {name: r["reset"] for name, r in self._mcu._registers.items()}
         self._memory = {
             name: [s["init"]] * s["size"] for name, s in self._mcu._spaces.items()
@@ -162,6 +210,7 @@ class Simulator(_External, _Debug, _Snapshots, _Loaders):
         for addr, value in cells.items():
             mem[addr] = value
             init[addr] = True
+            self._mark_cow_dirty(space, addr)
         self._images.append((space, dict(cells)))
 
     def _reg_parts(self, name):
@@ -267,6 +316,21 @@ class Simulator(_External, _Debug, _Snapshots, _Loaders):
         dynamic = False
         if device is not None:
             if peek:
+                peek_fn = getattr(device["obj"], "peek", None)
+                if (
+                    callable(peek_fn)
+                    and getattr(peek_fn, "__func__", None) is not _Device.peek
+                ):
+                    try:
+                        peeked = peek_fn(addr, self._cycle)
+                    except NotImplementedError:
+                        peeked = None
+                    if peeked is not None:
+                        if not _is_int(peeked):
+                            raise StateAccessError(
+                                f"{space}[{addr}]: device peek returned non-int {peeked!r}"
+                            )
+                        return peeked & ((1 << bits) - 1)
                 raise StateAccessError(f"{space}[{addr}]: cannot peek device")
             value = self._call(
                 "device",
@@ -336,6 +400,7 @@ class Simulator(_External, _Debug, _Snapshots, _Loaders):
                 )
             self._memory[space][addr] = value
             self._initialized[space][addr] = True
+            self._mark_cow_dirty(space, addr)
         record = WriteRecord("mem", space, addr, old, value, meta["cell_bits"], False)
         if not external:
             self._writes.append(record)
@@ -366,31 +431,40 @@ class Simulator(_External, _Debug, _Snapshots, _Loaders):
                 return "mem", name, addr
         raise TargetError(f"target={target!r}: invalid or outside space")
 
+    def device_ranges(self, space: str) -> tuple[tuple[int, int], ...]:
+        """Return sorted half-open ranges of attached devices in a memory space."""
+        if space not in self._mcu._spaces:
+            raise StateAccessError(f"space={space!r}: unknown space")
+        return tuple(
+            sorted(
+                (int.__int__(entry["lo"]), int.__int__(entry["hi"]))
+                for entry in self._devices
+                if entry["space"] == space
+            )
+        )
+
     def initialized_ranges(self, space: str) -> tuple[tuple[int, int], ...]:
         """Return sorted half-open ranges of initialized, non-device cells."""
         if space not in self._mcu._spaces:
             raise StateAccessError(f"space={space!r}: unknown space")
         initialized = self._initialized[space]
-        device_ranges = sorted(
-            (entry["lo"], entry["hi"])
-            for entry in self._devices
-            if entry["space"] == space
-        )
+        device_ranges = self.device_ranges(space)
         end = len(initialized)
         ranges = []
         scan_from = 0
         for scan_to, next_start in (*device_ranges, (end, end)):
-            start = None
-            addresses = range(scan_from, scan_to)
-            for addr in addresses:
-                if initialized[addr]:
-                    if start is None:
-                        start = addr
-                elif start is not None:
-                    ranges.append((start, addr))
-                    start = None
-            if start is not None:
-                ranges.append((start, addresses.stop))
+            pos = scan_from
+            while pos < scan_to:
+                try:
+                    start = initialized.index(True, pos, scan_to)
+                except ValueError:
+                    break
+                try:
+                    stop = initialized.index(False, start + 1, scan_to)
+                except ValueError:
+                    stop = scan_to
+                ranges.append((start, stop))
+                pos = stop + 1
             scan_from = next_start
         return tuple(ranges)
 
@@ -621,10 +695,16 @@ class Simulator(_External, _Debug, _Snapshots, _Loaders):
                 break
             names = {}
             for letter, operand in ins.get("operands", {}).items():
+                if operand._is_zero_width:
+                    resolved = _zero_width_display(operand, values, letter)
+                    if resolved is not None:
+                        names[letter] = resolved
+                    continue
                 value = values[letter]
                 bits = ins["compiled"].count(letter)
                 if operand.signed and value & (1 << (bits - 1)):
                     value -= 1 << bits
+                value = value * operand.scale + operand.bias
                 if operand.relative is not None:
                     value += pc + (
                         ins["length"] if operand.relative == "next_pc" else 0
@@ -635,21 +715,7 @@ class Simulator(_External, _Debug, _Snapshots, _Loaders):
                         if named_value == value:
                             names[letter] = name
                             break
-            syntax = ins["syntax"]
-            if names:
-                parts = []
-                for literal, field, fmt, conversion in _string.Formatter().parse(
-                    syntax
-                ):
-                    parts.append(literal)
-                    if field in names:
-                        parts.append(names[field])
-                    elif field is not None:
-                        conversion = "" if conversion is None else f"!{conversion}"
-                        parts.append(f"{{{field}{conversion}:{fmt}}}".format(**values))
-                syntax = "".join(parts)
-            else:
-                syntax = syntax.format(**values)
+            syntax = _format_syntax(ins["canonical_syntax"], values, names)
             result.append((pc, syntax, ins["length"]))
             pc += ins["length"]
         return result
@@ -663,6 +729,7 @@ class Simulator(_External, _Debug, _Snapshots, _Loaders):
             else:
                 self._memory[name][addr] = old
                 self._initialized[name][addr] = initialized
+                self._mark_cow_dirty(name, addr)
         del self._journal[mark:]
 
     def _event(
@@ -891,7 +958,17 @@ class Simulator(_External, _Debug, _Snapshots, _Loaders):
                                     self._instruction_active = False
                                 consumed = ins["cycles"] + self._extra
                                 name = ins["name"]
-                                text = ins["syntax"].format(**values)
+                                fmt_values = dict(values)
+                                znames = {}
+                                for zkey in ins.get("zero_width", ()):
+                                    resolved = _zero_width_display(
+                                        ins["operands"][zkey], fmt_values, zkey
+                                    )
+                                    if resolved is not None:
+                                        znames[zkey] = resolved
+                                text = _format_syntax(
+                                    ins["canonical_syntax"], fmt_values, znames
+                                )
                         self._phase = "C"
                         self._registers[self._mcu._pc] = self._next_pc & (
                             (1 << self._mcu._registers[self._mcu._pc]["bits"]) - 1

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rpkbin"
-version = "0.4.0"
+version = "0.5.0"
 description = "General-purpose utilities for IC design and verification workflows (MapBV, TablePack, JobCore, Flow, Wave, Calc, ISA simulation, mcucc)."
 readme = "README.md"
 authors = [

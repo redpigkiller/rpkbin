@@ -2452,4 +2452,7 @@ def test_gui_static_html_short_placeholders_and_hover_tooltips():
     assert "pop.offsetWidth" in html
     assert 'data-tooltip="${escapeAttr(point.target)}"' in html
     assert 'data-tooltip="${escapeAttr(point.condition)}"' in html
-    assert 'data-tooltip="Click to edit condition: ${escapeAttr(r.bp_cond)}"' in html
+    assert (
+        'data-tooltip="Click to edit condition: ${escapeAttr(bpCond)}"' in html
+        or 'data-tooltip="Click to edit condition: ${escapeAttr(r.bp_cond)}"' in html
+    )

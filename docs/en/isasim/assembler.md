@@ -7,7 +7,31 @@ The two-pass assembler translates a main assembly file and its `.include` tree a
 ## Syntax
 
 ```python
-op = Operand(signed=False, relative=None, names=None, range=None)
+op = Operand(
+    signed=False,
+    relative=None,
+    names=None,
+    range=None,
+    scale=1,
+    bias=0,
+    fixed=None,
+    ignored=False,
+)
+dialect = AssemblerDialect(
+    suffix_radix=False,
+    allow_alpha_leading_hex=False,
+    prefix_radix=False,
+    char_literals=False,
+    allow_const_hash_prefix=False,
+    allow_double_eq_const=False,
+    allow_dotless_directives=False,
+    allow_slash_division=False,
+    current_addr_symbol=None,
+    comment_prefixes=(";",),
+    source_encodings=("utf-8-sig",),
+    endian=None,
+    case_sensitive_names=True,
+)
 image = assemble(
     mcu,
     source,
@@ -16,7 +40,7 @@ image = assemble(
     include_paths=(),
     defines=None,
     endian=None,
-    case_sensitive_names=True,
+    case_sensitive_names=None,
 )
 image = Assembly.load(mcu, path)
 image = Assembly.from_external(
@@ -27,14 +51,14 @@ image = Assembly.from_external(
     records=(),
     symbols=None,
     constants=None,
-    case_sensitive_names=True,
+    case_sensitive_names=None,
 )
 sim.load_assembly(image)
 rows = sim.source_context(where=None, *, context=2)
 ```
 
 ```bash
-rpk-isasim assemble MCU.py SOURCE.asm [-o OUTPUT] [--listing LISTING] [-I DIR]... [-D NAME[=VAL]]... [--endian {little,big}] [--case-insensitive]
+rpk-isasim assemble MCU.py SOURCE.asm [-o OUTPUT] [--listing LISTING] [-I DIR]... [-D NAME[=VAL]]... [--endian {little,big}] [--case-insensitive | --case-sensitive]
 ```
 
 ## Description
@@ -46,23 +70,49 @@ rpk-isasim assemble MCU.py SOURCE.asm [-o OUTPUT] [--listing LISTING] [-I DIR]..
 - `Simulator.load_assembly(image)` atomically replaces program memory and binds source lines for `source_context()`, `source_line()`, and `filename:line` / `:line` breakpoints.
 - `rpk-isasim assemble` writes `<source_parent>/<source_stem>.isa.json` unless `-o` / `--output` specifies another path.
 
-## Declare Instruction Operands
+## Declare Instruction Operands, Pseudo-Instructions, and Dialects
 
-`MCU.instr()` uses its `syntax` template as the assembly grammar and accepts `operands` to configure each encoded pattern letter:
+`MCU.instr()` uses `syntax` (a single `str` or non-empty `Sequence[str]`, where the first entry is the canonical disassembly format and all entries are accepted during assembly) and accepts `operands` to configure pattern fields or zero-width syntax fields:
 
 ```text
 MCU.instr(pattern, *, syntax, cycles, name=None, operands=None, overrides=None, kind=None) -> decorator
-Operand(signed: bool = False, relative: str | None = None, names: Mapping[str, int] | None = None, range: tuple[int, int] | None = None)
+MCU.pseudo(syntax, expansion, *, operands=None) -> None
+MCU.dialect(dialect=None, **kwargs) -> None
+Operand(signed: bool = False, relative: str | None = None, names: Mapping[str, int] | None = None, range: tuple[int, int] | None = None, scale: int = 1, bias: int = 0, fixed: int | None = None, ignored: bool = False)
 ```
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `signed` | `bool` | `False` | Encodes field values in two's complement instead of unsigned raw integers. |
 | `relative` | `str \| None` | `None` | Set `"pc"` or `"next_pc"` to take an absolute target cell address in assembly and encode the signed displacement from that base without PC wrap-around. |
-| `names` | `Mapping[str, int] \| None` | `None` | Maps identifier tokens to unique integers fitting the field width; disassembly emits the declared name. |
-| `range` | `tuple[int, int] \| None` | `None` | Inclusive `(lo, hi)` filter checked during layout (cannot depend on labels). |
+| `names` | `Mapping[str, int] \| None` | `None` | Maps non-empty tokens (without whitespace or commas, e.g. `r0.3`) to integers fitting the scaled/biased field domain; many-to-one aliases are allowed and disassembly emits the first declared name. |
+| `range` | `tuple[int, int] \| None` | `None` | Inclusive `(lo, hi)` logical filter checked during layout (cannot depend on labels). |
+| `scale` | `int` | `1` | Positive integer step (`>= 1`). Encodes `(value - bias) // scale` (requiring `(value - bias) % scale == 0`) and disassembles as `raw * scale + bias`. Applied after `relative` displacement when combined. |
+| `bias` | `int` | `0` | Integer offset paired with `scale`. |
+| `fixed` | `int \| None` | `None` | Zero-width operand (must not name a pattern letter): validates expression equals this integer constant and emits 0 pattern bits. |
+| `ignored` | `bool` | `False` | Zero-width operand (must not name a pattern letter): validates expression/name without emitting pattern bits (disassembles as `0` or first `names` key). |
 
-Every pattern field placeholder must appear exactly once in `syntax`. Missing, repeated, adjacent, or whitespace-only separated placeholders are rejected; use explicit delimiters such as `OP {a}, {b}` or `OP r{a}, r{b}`. Don't-care (`-`) pattern bits encode as zero. Neither `names` nor `range` combines with `relative`. When multiple instruction variants share a mnemonic, `range` filters viable templates and assembly requires exactly one match. `disassemble()` converts signed fields back to signed integers and relative fields back to absolute target addresses, while callbacks and trace events still receive or display raw decoded field bits.
+Every pattern field placeholder must appear once in each `syntax` entry, and every zero-width operand must appear in at least one `syntax` entry. Missing pattern fields, repeated fields, adjacent placeholders, or whitespace-only separated placeholders are rejected; use explicit delimiters such as `OP {a}, {b}` or `OP r{a}, r{b}`. Don't-care (`-`) pattern bits encode as zero. Neither `names` nor `range` combines with `relative`. When multiple syntax aliases of the same instruction match identically, they deduplicate deterministically; different bindings or different instructions matching one input raise `AssemblyError`.
+
+`MCU.pseudo(syntax, expansion, *, operands=None)` declares an assembly-only 1-to-1 or 1-to-N expansion into declared instructions (preserving the original source line in `SourceRecord` and listings; max expansion depth `16`; disallows ambiguity with real instructions).
+
+`MCU.dialect(...)` configures opt-in `AssemblerDialect` options (included in `_isa_hash`):
+
+| Field | Default | Description |
+| :--- | :--- | :--- |
+| `suffix_radix` | `False` | Enable suffix radix literals (`10h`, `0FFh`, `1010b`, `10d`, `77o`). |
+| `allow_alpha_leading_hex` | `False` | Deterministically parse `[A-Fa-f][0-9A-Fa-f_]*[hH]` (such as `#FFh`, `#ffh`, `DEADh`) as hex literals alongside `0xFF` (requires `suffix_radix=True`; rejects symbol/label/constant/`-D` declarations using matching names). |
+| `prefix_radix` | `False` | Enable prefix radix literals (`$FF` hex, `%1010` binary). |
+| `char_literals` | `False` | Enable single-quoted ASCII character literals (`'A'`, `'\n'`, `'\x41'`). |
+| `allow_const_hash_prefix` | `False` | Allow an optional `#` prefix on the right-hand side of constant definitions (`FOO EQU #10h`). |
+| `allow_double_eq_const` | `False` | Enable `NAME == expr` constant definitions. |
+| `allow_dotless_directives` | `False` | Allow omitting the leading `.` on directives (`ORG`, `DB`, `DW`, `DS`, `BYTE`, `WORD`, `ALIGN`, `EQU`, `SET`, `INCLUDE`, `IF`, `ELSIF`, `ELIF`, `ELSE`, `ENDIF`, `IFDEF`, `IFNDEF`). |
+| `allow_slash_division` | `False` | Enable `/` integer division truncating toward zero (coexists with `//` floor division unless `"//"` is configured in `comment_prefixes`). |
+| `current_addr_symbol` | `None` | Set `"$"` or `"."` to resolve to the current Pass 1/2 cell address `addr` in expressions. |
+| `comment_prefixes` | `(";",)` | Unquoted line comment delimiters (e.g. `(";", "//")`). |
+| `source_encodings` | `("utf-8-sig",)` | Ordered codec fallback list used when reading `.asm` and `.include` files (e.g. `("utf-8-sig", "cp950")`). |
+| `endian` | `None` | MCU default byte order (`"little"` / `"big"`) when `endian=None` is passed to `assemble()` / CLI / GUI. |
+| `case_sensitive_names` | `True` | MCU default name case sensitivity when `case_sensitive_names=None` is passed to `assemble()` / `Assembly.from_external()` / CLI / GUI. |
 
 ## Source Syntax
 
@@ -80,22 +130,24 @@ entry: PLUS limit
 
 | Statement | Meaning |
 | :--- | :--- |
-| `label:` | Bind a label name to the current output cell address. |
-| `NAME = expr`, `NAME EQU expr`, `.equ NAME, expr` | Define an integer constant (forward constant references allowed unless cyclic). |
+| `label:`, `label::`, `label :` | Bind a label name to the current output cell address. |
+| `NAME = expr`, `NAME EQU expr`, `.equ NAME, expr`, `NAME == expr` | Define an immutable integer constant (`NAME == expr` requires `allow_double_eq_const=True`; forward constant references allowed unless cyclic). |
+| `.set NAME, expr`, `NAME SET expr` | Define or reassign an assembly-time variable sequentially in source/layout order. |
 | `.org expr` | Set the current output cell address (must resolve during layout; cannot depend on a later label). |
 | `.cell expr[, expr ...]` | Emit one or more unsigned raw program cells. |
-| `.db v1, v2, ...` | Emit 8-bit cells (only when `cell_bits == 8`); accepts signed/unsigned `-128..255` (two's complement). |
-| `.dw v1, v2, ...` | Emit 16-bit values (`-32768..65535`); writes one 16-bit cell or two 8-bit cells using `endian`. |
+| `.db item, ...`, `.byte item, ...` | Emit 8-bit cells (only when `cell_bits == 8`); accepts `-128..255` expressions and double/single-quoted ASCII strings (`"OK", 'GO', 0`, while expressions like `'B' - 'A'` evaluate numerically when `char_literals=True`). |
+| `.dw v1, v2, ...`, `.word v1, v2, ...` | Emit 16-bit values (`-32768..65535`); writes one 16-bit cell or two 8-bit cells using `endian`. |
 | `.space n[, fill]`, `.ds n[, fill]` | Emit `n >= 0` cells initialized to `fill` (default `0`, unsigned cell range checked even when `n=0`). `n` cannot depend on labels. |
-| `MNEMONIC operand[, ...]` | Encode an instruction declared via `MCU.instr()`. |
+| `.align n[, fill]` | Pad with `fill` (default `0`) up to the next multiple of `n >= 1`. |
+| `MNEMONIC operand[, ...]` | Encode an instruction declared via `MCU.instr()` or expand `MCU.pseudo()`. |
 
-Expressions support decimal, `0x`, `0b`, and `0o` integers, labels and constants, parentheses, unary `+`, `-`, `~`, and binary `+`, `-`, `*`, `//`, `%`, `<<`, `>>`, `&`, `|`, `^`. Expressions are parsed by the assembler AST evaluator, never Python `eval()`. Hard limits: 4096 characters and 128 AST nodes per expression, 4096 bits per integer, shift counts `0..4096`, and 64 nested constant references. `.cell` data lines may carry labels, but are not executable breakpoint locations.
+Expressions support decimal, `0x`, `0b`, and `0o` integers (plus opt-in suffix/prefix radix, ASCII character literals, and current address counter `$`/`.` via `AssemblerDialect`), labels and constants, `low(x)` (`x & 0xFF`) and `high(x)` (`(x >> 8) & 0xFF`), parentheses, unary `+`, `-`, `~`, and binary `+`, `-`, `*`, `//`, `/` (truncating toward zero when `allow_slash_division=True`), `%`, `<<`, `>>`, `&`, `|`, `^`. Expressions are parsed by the assembler AST evaluator, never Python `eval()`. Hard limits: 4096 characters and 128 AST nodes per expression, 4096 bits per integer, shift counts `0..4096`, and 64 nested constant references. `.cell` data lines may carry labels, but are not executable breakpoint locations.
 
 ## Include Source and Select a Branch
 
-`.include "path"` searches the including file's directory before `include_paths` (virtual sources such as `"<string>"` search only `include_paths`). Keys under the main file's directory are stored relative to it; external paths are stored as POSIX absolute paths. Include cycles and depths over 16 raise `AssemblyError`. Input files accept a UTF-8 BOM and normalize line endings to LF; semicolons inside quotes stay part of the filename.
+`.include "path"` (or `.include 'path'`) searches the including file's directory before `include_paths` (virtual sources such as `"<string>"` search only `include_paths`). Keys under the main file's directory are stored relative to it; external paths are stored as POSIX absolute paths. Include cycles and depths over 16 raise `AssemblyError`. Input files normalize line endings to LF and decode using `source_encodings` (default `("utf-8-sig",)`), while configured comment prefixes inside quotes stay part of strings or paths.
 
-`.if`, `.elseif`, `.else`, `.endif`, `.ifdef`, and `.ifndef` select active lines within the same file. Inactive branches do not evaluate expressions or open `.include` targets. `.if` and `.elseif` require constants whose dependencies are already visible and label-free; `.ifdef` and `.ifndef` test only whether a constant name is defined. Condition precedence runs from unary `+`, `-`, `~`, `not`, `!` through arithmetic/bitwise operators, left-to-right comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), `and`, and `or`, returning `0` or `1` (evaluating both sides of `and`/`or`).
+`.if`, `.elseif` / `.elsif` / `.elif`, `.else`, `.endif`, `.ifdef`, and `.ifndef` (including `.if(expr)` without whitespace before `(`) select active lines within the same file. Inactive branches do not evaluate expressions or open `.include` targets. Conditions support `and` / `&&`, `or` / `||`, `not` / `!`, `defined(SYM)`, `low(x)`, `high(x)`, and left-to-right comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), returning `0` or `1` (`&&` / `||` short-circuit so guards like `defined(SYM) && SYM == 1` work safely, while `and` / `or` evaluate both operands).
 
 ### Example 1: Include, Conditional Assembly, and Portable Bundle
 
@@ -232,8 +284,9 @@ These options apply to `assemble`, and to `run` / `repl` when the input format i
 | `--listing LISTING` | `-` | `None` | Write formatted assembly listing to `LISTING` (`assemble` only). |
 | `-I DIR`, `--include-dir DIR` | `-` | `[]` | Repeatable include search directory. |
 | `-D NAME[=VAL]` | `-` | `[]` | Repeatable integer constant definition (`NAME` defaults to `1`; accepts integer literals such as `-0x2`, not expressions). |
-| `--endian {little,big}` | `-` | `None` | Byte order for multi-byte `.dw` values on 8-bit program spaces. |
-| `--case-insensitive` | `-` | `False` | Match labels, constants, and named operands case-insensitively. |
+| `--endian {little,big}` | `-` | `None` (uses `MCU` dialect default) | Byte order for multi-byte `.dw` values on 8-bit program spaces. |
+| `--case-insensitive` | `-` | `False` | Match labels, constants, and named operands case-insensitively (overrides `MCU` dialect default). |
+| `--case-sensitive` | `-` | `False` | Match labels, constants, and named operands case-sensitively (overrides `MCU` dialect default). |
 
 In the REPL, `source [where] [context]` prints `filename:line pc=0xADDR`, marks the active row with `> line: text`, prints context lines as `  line: text`, and appends `cells: 0x...`. `where` and stop displays print the same source view when mapped, `no source at 0xADDR` when unmapped, or `source unavailable: ...` if program memory no longer matches the assembly. See the [API Reference](reference.md#cli-and-repl) for all 25 REPL commands and 7 aliases.
 

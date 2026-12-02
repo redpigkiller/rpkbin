@@ -119,7 +119,7 @@ def test_description_is_deeply_immutable():
                     setattr(value, field.name, child)
                 check(child)
         else:
-            assert type(value) in (str, int, bool)
+            assert type(value) in (str, int, bool, type(None))
 
     check(desc)
 

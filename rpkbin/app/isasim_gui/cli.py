@@ -66,6 +66,27 @@ def build_parser() -> argparse.ArgumentParser:
         default=200,
         help="Maximum back-step snapshots (default: 200, 0 disables history)",
     )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=50000,
+        help="Default step limit for Continue and Run to Cursor (default: 50000)",
+    )
+    parser.add_argument(
+        "--program-id",
+        default=None,
+        help="Stable identifier for GUI local storage (defaults to program path or bundle main key)",
+    )
+    parser.add_argument(
+        "--thread-selector",
+        default=None,
+        help="Register or register.field identifying the active thread for Step Over/Out",
+    )
+    parser.add_argument(
+        "--memory-filter",
+        default="",
+        help="Initial memory address filter (e.g. '0x00..0x3f, 0x80:8')",
+    )
     parser.add_argument("--call-mnemonics", type=_mnemonics, default=(),
                         help="Comma-separated call mnemonics for models without instruction kinds")
     parser.add_argument("--return-mnemonics", type=_mnemonics, default=(),
@@ -83,12 +104,22 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--port must be between 0 and 65535")
     if args.max_history < 0:
         parser.error("--max-history must be non-negative")
+    if args.max_steps < 1:
+        parser.error("--max-steps must be >= 1")
     if {word.casefold() for word in args.call_mnemonics} & {word.casefold() for word in args.return_mnemonics}:
         parser.error("Call and return mnemonic lists must be disjoint")
     is_bundle = args.program.lower().endswith(".isa.json")
     if is_bundle:
-        if args.include_dir or args.D or args.endian is not None or args.case_insensitive:
-            parser.error("-I, -D, --endian and --case-insensitive require ASM input")
+        if (
+            args.include_dir
+            or args.D
+            or args.endian is not None
+            or args.case_insensitive
+            or args.case_sensitive
+        ):
+            parser.error(
+                "-I, -D, --endian, --case-insensitive and --case-sensitive require ASM input"
+            )
         asm_options = {}
     else:
         asm_options = _assembly_options(args, parser)
@@ -100,6 +131,10 @@ def main(argv: list[str] | None = None) -> int:
             asm_path=args.program,
             script_path=args.script,
             max_history=args.max_history,
+            max_steps=args.max_steps,
+            program_id=args.program_id,
+            thread_selector=args.thread_selector,
+            memory_filter=args.memory_filter,
             call_mnemonics=args.call_mnemonics,
             return_mnemonics=args.return_mnemonics,
             **asm_options,

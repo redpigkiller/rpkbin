@@ -1,0 +1,1069 @@
+"""Tests for declarative assembler, operand, and dialect extensions."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from rpkbin import isasim as isa
+from rpkbin.isasim.assembler import _assemble_file, _isa_hash
+from rpkbin.isasim.cli import main as cli_main
+
+
+def _base_mcu(name: str = "dialect_demo", *, cell_bits: int = 8, size: int = 128) -> isa.MCU:
+    mcu = isa.MCU(name)
+    mcu.space(
+        "prog",
+        cell_bits=cell_bits,
+        size=size,
+        access="ro",
+        reset_state="uninitialized",
+        init=0,
+        is_program=True,
+    )
+    mcu.reg("pc", bits=16, reset=0, is_pc=True)
+    mcu.reg("v", bits=16, reset=0)
+    for policy in (
+        "on_undefined_opcode",
+        "on_out_of_range",
+        "on_write_to_readonly",
+        "on_uninitialized_read",
+    ):
+        getattr(mcu, policy)("stop")
+    return mcu
+
+
+def test_multi_syntax_aliases_dedup_ambiguity_and_disassembly(tmp_path):
+    mcu = _base_mcu()
+
+    @mcu.instr(
+        "0001 rrrr",
+        syntax=("MOV {r}, {imm}", "LOAD {r}, {imm}", "MOV {r},{imm}"),
+        cycles=1,
+        operands={
+            "r": isa.Operand(names={"r0.0": 0, "r0.1": 1}),
+            "imm": isa.Operand(fixed=0),
+        },
+    )
+    def mov_zero(st, r):
+        st.reg["v"] = r
+
+    @mcu.instr("1111 0000", syntax=("HLT", "STOP"), cycles=1)
+    def hlt(st):
+        st.halt("done")
+
+    img = isa.assemble(mcu, "LOAD r0.1, 0\nMOV r0.0, 0\nSTOP\n", filename="alias.asm")
+    assert img.cells == {0: 0x11, 1: 0x10, 2: 0xF0}
+
+    bundle = tmp_path / "alias.isa.json"
+    img.save(bundle)
+    loaded = isa.Assembly.load(mcu, bundle)
+    assert loaded.cells == img.cells
+
+    sim = isa.Simulator(mcu)
+    sim.load_assembly(loaded)
+    assert sim.disassemble(0, 3) == [
+        (0, "MOV r0.1, 0", 1),
+        (1, "MOV r0.0, 0", 1),
+        (2, "HLT", 1),
+    ]
+    res = sim.run(max_steps=10)
+    assert res.stop_reason == "halted"
+    events = sim.recent_events(4)
+    assert events[0].text == "MOV 1, 0"
+
+    # Two syntax aliases of the same instruction with different operand bindings must fail.
+    ambig = _base_mcu("ambig")
+
+    @ambig.instr("0001 0000 aaaa bbbb", syntax=("SW {a}, {b}", "SW {b}, {a}"), cycles=1)
+    def sw(st, a, b):
+        st.reg["v"] = a + b
+
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*found 2"):
+        isa.assemble(ambig, "SW 1, 2", filename="bad.asm")
+
+    # Different syntax alias order must change _isa_hash and reject bundle load.
+    mcu2 = _base_mcu()
+
+    @mcu2.instr(
+        "0001 rrrr",
+        syntax=("LOAD {r}, {imm}", "MOV {r}, {imm}"),
+        cycles=1,
+        operands={
+            "r": isa.Operand(names={"r0.0": 0, "r0.1": 1}),
+            "imm": isa.Operand(fixed=0),
+        },
+    )
+    def mov_zero2(st, r):
+        st.reg["v"] = r
+
+    @mcu2.instr("1111 0000", syntax=("HLT", "STOP"), cycles=1)
+    def hlt2(st):
+        st.halt("done")
+
+    mcu2._validate()
+    assert _isa_hash(mcu) != _isa_hash(mcu2)
+    with pytest.raises(isa.LoadError):
+        isa.Assembly.load(mcu2, bundle)
+
+
+@pytest.mark.parametrize("bad_syntax", ["", (), ("",), ("OK {a}", "")])
+def test_multi_syntax_validation_errors(bad_syntax):
+    mcu = _base_mcu()
+
+    @mcu.instr("0001 aaaa", syntax=bad_syntax, cycles=1)
+    def op(st, a):
+        pass
+
+    with pytest.raises(isa.MCUDefinitionError):
+        isa.Simulator(mcu)
+
+
+def test_zero_width_fixed_and_ignored_operands(tmp_path):
+    mcu = _base_mcu()
+
+    @mcu.instr(
+        "0001 rrrr",
+        syntax="CLR {r}, {z}, {tag}",
+        cycles=1,
+        operands={
+            "r": isa.Operand(names={"slot0": 0, "slot1": 1}),
+            "z": isa.Operand(fixed=0),
+            "tag": isa.Operand(ignored=True, names={"hint": 7, "alt": 7}),
+        },
+    )
+    def clr(st, r):
+        st.reg["v"] = r
+
+    @mcu.instr(
+        "0010 aaaa",
+        syntax=("LD {a}, {base}", "LD0 {a}"),
+        cycles=1,
+        operands={"base": isa.Operand(fixed=16)},
+    )
+    def ld_base(st, a):
+        st.reg["v"] = a
+
+    @mcu.instr(
+        "0011 aaaa",
+        syntax="IGN {a}, {expr}",
+        cycles=1,
+        operands={"expr": isa.Operand(ignored=True)},
+    )
+    def ign_expr(st, a):
+        st.reg["v"] = a
+
+    @mcu.instr(
+        "0100 aaaa",
+        syntax="FIXN {a}, {z}",
+        cycles=1,
+        operands={"z": isa.Operand(fixed=0, names={"zero": 0, "z0": 0})},
+    )
+    def fixn(st, a):
+        st.reg["v"] = a
+
+    @mcu.instr("1111 0000", syntax="HLT", cycles=1)
+    def hlt(st):
+        st.halt("done")
+
+    src = (
+        "CLR slot1, 1 - 1, alt\n"
+        "LD 5, 16\n"
+        "LD0 6\n"
+        "IGN 3, 10 + 20\n"
+        "FIXN 2, z0\n"
+        "FIXN 4, zero\n"
+        "HLT\n"
+    )
+    img = isa.assemble(mcu, src, filename="zw.asm")
+    assert img.cells == {
+        0: 0x11,
+        1: 0x25,
+        2: 0x26,
+        3: 0x33,
+        4: 0x42,
+        5: 0x44,
+        6: 0xF0,
+    }
+
+    bundle = tmp_path / "zw.isa.json"
+    img.save(bundle)
+    loaded = isa.Assembly.load(mcu, bundle)
+    sim = isa.Simulator(mcu)
+    sim.load_assembly(loaded)
+    assert sim.disassemble(0, 7) == [
+        (0, "CLR slot1, 0, hint", 1),
+        (1, "LD 5, 16", 1),
+        (2, "LD 6, 16", 1),
+        (3, "IGN 3, 0", 1),
+        (4, "FIXN 2, zero", 1),
+        (5, "FIXN 4, zero", 1),
+        (6, "HLT", 1),
+    ]
+    assert sim.run(max_steps=10).stop_reason == "halted"
+
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*equal 0"):
+        isa.assemble(mcu, "CLR slot0, 1, hint", filename="bad.asm")
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*not a declared name"):
+        isa.assemble(mcu, "CLR slot0, 0, bogus", filename="bad.asm")
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*unknown name"):
+        isa.assemble(mcu, "IGN 1, missing_sym", filename="bad.asm")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"fixed": 0, "ignored": True},
+        {"fixed": 0, "range": (0, 1)},
+        {"fixed": 0, "signed": True},
+        {"ignored": True, "relative": "pc"},
+        {"fixed": 0, "names": {"a": 1}},
+    ],
+)
+def test_zero_width_operand_rejects_invalid_combinations(kwargs):
+    with pytest.raises(isa.MCUDefinitionError):
+        isa.Operand(**kwargs)
+
+
+def test_zero_width_operand_validation_on_mcu():
+    mcu = _base_mcu()
+
+    @mcu.instr(
+        "0001 aaaa",
+        syntax="OP {a}",
+        cycles=1,
+        operands={"a": isa.Operand(fixed=0)},
+    )
+    def op_on_letter(st, a):
+        pass
+
+    with pytest.raises(isa.MCUDefinitionError):
+        isa.Simulator(mcu)
+
+    mcu2 = _base_mcu()
+
+    @mcu2.instr(
+        "0001 aaaa",
+        syntax="OP {a}",
+        cycles=1,
+        operands={"unused": isa.Operand(fixed=0)},
+    )
+    def op_unused(st, a):
+        pass
+
+    with pytest.raises(isa.MCUDefinitionError):
+        isa.Simulator(mcu2)
+
+
+def test_relaxed_names_dotted_keys_and_many_to_one_aliases(tmp_path):
+    mcu = _base_mcu()
+
+    @mcu.instr(
+        "0001 rrrr",
+        syntax="BIT {r}",
+        cycles=1,
+        operands={
+            "r": isa.Operand(
+                names={
+                    "sr.cy": 0,
+                    "carry": 0,
+                    "p1.0": 1,
+                    "r0.3": 3,
+                    "[ix+0]": 4,
+                }
+            )
+        },
+    )
+    def bit_op(st, r):
+        st.reg["v"] = r
+
+    @mcu.instr("1111 0000", syntax="HLT", cycles=1)
+    def hlt(st):
+        st.halt("done")
+
+    img = isa.assemble(mcu, "BIT carry\nBIT sr.cy\nBIT p1.0\nBIT r0.3\nBIT [ix+0]\nHLT")
+    assert img.cells == {0: 0x10, 1: 0x10, 2: 0x11, 3: 0x13, 4: 0x14, 5: 0xF0}
+    sim = isa.Simulator(mcu)
+    sim.load_assembly(img)
+    assert sim.disassemble(0, 5) == [
+        (0, "BIT sr.cy", 1),
+        (1, "BIT sr.cy", 1),
+        (2, "BIT p1.0", 1),
+        (3, "BIT r0.3", 1),
+        (4, "BIT [ix+0]", 1),
+    ]
+
+    bundle = tmp_path / "names.isa.json"
+    img.save(bundle)
+    assert isa.Assembly.load(mcu, bundle).cells == img.cells
+
+    with pytest.raises(isa.MCUDefinitionError):
+        isa.Operand(names={"bad key": 0})
+    with pytest.raises(isa.MCUDefinitionError):
+        isa.Operand(names={"a,b": 0})
+
+
+def test_operand_scale_and_bias_with_signed_and_relative(tmp_path):
+    mcu = _base_mcu(cell_bits=16, size=64)
+
+    @mcu.instr(
+        "0001 0000 0000 iiii",
+        syntax="ADJ {i}",
+        cycles=1,
+        operands={"i": isa.Operand(scale=2, bias=4, range=(4, 18))},
+    )
+    def adj(st, i):
+        st.reg["v"] = i * 2 + 4
+
+    @mcu.instr(
+        "0010 0000 0000 rrrr",
+        syntax="BR {r}",
+        cycles=1,
+        operands={"r": isa.Operand(signed=True, relative="next_pc", scale=2)},
+    )
+    def br(st, r):
+        st.next_pc += isa.helpers.to_signed(r, 4) * 2
+
+    @mcu.instr(
+        "0011 0000 0000 rrrr",
+        syntax="BRPC {r}",
+        cycles=1,
+        operands={"r": isa.Operand(signed=True, relative="pc", scale=2)},
+    )
+    def br_pc(st, r):
+        st.next_pc = st.pc + isa.helpers.to_signed(r, 4) * 2
+
+    @mcu.instr("1111 0000 0000 0000", syntax="HLT", cycles=1)
+    def hlt(st):
+        st.halt("done")
+
+    src = "ADJ 4\nADJ 18\nBR target\nHLT\nHLT\ntarget: HLT\n"
+    img = isa.assemble(mcu, src, filename="scale.asm")
+    assert img.cells == {
+        0: 0x1000,
+        1: 0x1007,
+        2: 0x2001,  # target(5) - next_pc(3) = 2 -> encoded 2 // 2 = 1
+        3: 0xF000,
+        4: 0xF000,
+        5: 0xF000,
+    }
+    bundle = tmp_path / "scale.isa.json"
+    img.save(bundle)
+    loaded = isa.Assembly.load(mcu, bundle)
+    sim = isa.Simulator(mcu)
+    sim.load_assembly(loaded)
+    assert sim.disassemble(0, 3) == [
+        (0, "ADJ 4", 1),
+        (1, "ADJ 18", 1),
+        (2, "BR 5", 1),
+    ]
+    res = sim.run(max_steps=10)
+    assert (res.stop_reason, res.pc) == ("halted", 6)
+
+    # Negative backward displacement with relative="pc" and scale=2
+    back_img = isa.assemble(mcu, "back: HLT\nHLT\nBRPC back\n")
+    assert back_img.cells == {0: 0xF000, 1: 0xF000, 2: 0x300F}
+    sim.load_assembly(back_img)
+    assert sim.disassemble(2, 1) == [(2, "BRPC 0", 1)]
+
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*range"):
+        isa.assemble(mcu, "ADJ 5", filename="bad.asm")
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*align"):
+        isa.assemble(mcu, "BR odd\nHLT\nodd: HLT", filename="bad.asm")
+    with pytest.raises(isa.MCUDefinitionError):
+        isa.Operand(scale=0)
+    with pytest.raises(isa.MCUDefinitionError):
+        isa.Operand(bias=1.5)  # type: ignore[arg-type]
+
+    mcu_bad = _base_mcu(cell_bits=16, size=64)
+
+    @mcu_bad.instr(
+        "0001 0000 0000 iiii",
+        syntax="ADJ {i}",
+        cycles=1,
+        operands={"i": isa.Operand(scale=2, bias=4, names={"odd": 5})},
+    )
+    def adj_bad(st, i):
+        pass
+
+    with pytest.raises(isa.MCUDefinitionError):
+        isa.Simulator(mcu_bad)
+
+
+def test_pseudo_instructions_1_to_n_nested_and_errors(tmp_path):
+    mcu = _base_mcu()
+
+    @mcu.instr(
+        "0001 rr ii",
+        syntax="MOVI r{r}, {i}",
+        cycles=1,
+        operands={"r": isa.Operand(range=(0, 3))},
+    )
+    def movi(st, r, i):
+        st.reg["v"] = (st.reg["v"] & ~0xF) | (r << 2) | (i & 3)
+
+    @mcu.instr("0010 00 rr", syntax="INC r{r}", cycles=1)
+    def inc(st, r):
+        st.reg["v"] += 1
+
+    @mcu.instr("1111 0000", syntax="HLT", cycles=1)
+    def hlt(st):
+        st.halt("done")
+
+    mcu.pseudo(
+        "CLR {dst}",
+        "MOVI {dst}, 0",
+        operands={"dst": isa.Operand(names={"r0": 0, "r1": 1})},
+    )
+    mcu.pseudo("CLR2 {dst}", ("CLR {dst}", "INC {dst}"))
+
+    src = "CLR r1\nCLR2 r0\nHLT\n"
+    img = isa.assemble(mcu, src, filename="pseudo.asm")
+    assert img.cells == {0: 0x14, 1: 0x10, 2: 0x20, 3: 0xF0}
+    records = img.records()
+    assert [(r.addr, r.line, r.cells) for r in records] == [
+        (0, 1, (0x14,)),
+        (1, 2, (0x10, 0x20)),
+        (3, 3, (0xF0,)),
+    ]
+    assert "pseudo.asm:2" in img.listing()
+
+    bundle = tmp_path / "pseudo.isa.json"
+    img.save(bundle)
+    loaded = isa.Assembly.load(mcu, bundle)
+    sim = isa.Simulator(mcu)
+    sim.load_assembly(loaded)
+    assert sim.disassemble(0, 4) == [
+        (0, "MOVI r1, 0", 1),
+        (1, "MOVI r0, 0", 1),
+        (2, "INC r0", 1),
+        (3, "HLT", 1),
+    ]
+    assert sim.disassemble("pseudo.asm:2") == [(1, "MOVI r0, 0", 1)]
+    assert sim.source_line(1) == ("pseudo.asm", 2)
+    assert sim.source_line(2) == ("pseudo.asm", 2)
+    bp = sim.add_breakpoint("pseudo.asm:2")
+    assert bp == 1
+    assert sim.run(max_steps=10).pc == 1
+    # Continuing from a 1-to-N pseudo breakpoint must NOT hit sub-instruction 2 at pc=2.
+    cont = sim.run(max_steps=10)
+    assert cont.stop_reason == "halted"
+    assert cont.pc == 4
+    assert cont.instructions == 3
+
+    # Negative: pseudo operand rejection
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*not a declared name"):
+        isa.assemble(mcu, "CLR r2", filename="bad.asm")
+
+    # Negative: pseudo recursion limit
+    rec_mcu = _base_mcu("rec")
+
+    @rec_mcu.instr("1111 0000", syntax="HLT", cycles=1)
+    def r_hlt(st):
+        st.halt("done")
+
+    rec_mcu.pseudo("LOOP {x}", "LOOP {x}")
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*depth exceeds 16"):
+        isa.assemble(rec_mcu, "LOOP 1", filename="bad.asm")
+
+    # Negative: ambiguity between pseudo and real instruction
+    amb_mcu = _base_mcu("amb_pseudo")
+
+    @amb_mcu.instr("1111 0000", syntax="HLT", cycles=1)
+    def a_hlt(st):
+        st.halt("done")
+
+    amb_mcu.pseudo("HLT", "HLT")
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*ambiguous"):
+        isa.assemble(amb_mcu, "HLT", filename="bad.asm")
+
+    # Negative: invalid pseudo declaration
+    bad_mcu = _base_mcu("bad_pseudo")
+
+    @bad_mcu.instr("1111 0000", syntax="HLT", cycles=1)
+    def b_hlt(st):
+        st.halt("done")
+
+    bad_mcu.pseudo("BAD {x}", "HLT {y}")
+    with pytest.raises(isa.MCUDefinitionError):
+        isa.Simulator(bad_mcu)
+
+
+def test_dialect_numeric_literals_and_hash_const(tmp_path):
+    mcu = _base_mcu()
+    mcu.dialect(
+        suffix_radix=True,
+        prefix_radix=True,
+        char_literals=True,
+        allow_const_hash_prefix=True,
+    )
+
+    @mcu.instr("1111 0000", syntax="HLT", cycles=1)
+    def hlt(st):
+        st.halt("done")
+
+    src = (
+        "C1 EQU #10h\n"
+        "C2 = #0bh\n"
+        "C3 = #0B0h\n"
+        ".if 0FFh == $FF && 1010b == %1010 && 77o == 0o77 && 'A' == 65\n"
+        ".cell C1, C2, C3, 10d, 10 % %11, '\\n', '\\\\', '\\'', '\\x41'\n"
+        ".endif\n"
+        "HLT\n"
+    )
+    # Note: && requires conditional, let's check both && and numeric literals here!
+    img = isa.assemble(mcu, src, filename="lit.asm")
+    assert img.cells == {
+        0: 16,
+        1: 11,
+        2: 0xB0,
+        3: 10,
+        4: 1,
+        5: 10,
+        6: 92,
+        7: 39,
+        8: 65,
+        9: 0xF0,
+    }
+
+    bundle = tmp_path / "lit.isa.json"
+    img.save(bundle)
+    assert isa.Assembly.load(mcu, bundle).cells == img.cells
+
+    # Opt-in check: disabled by default on plain MCU
+    plain = _base_mcu("plain")
+
+    @plain.instr("1111 0000", syntax="HLT", cycles=1)
+    def p_hlt(st):
+        st.halt("done")
+
+    for bad in (".cell 10h", ".cell $10", ".cell %10", ".cell 'A'", "C EQU #1\nHLT"):
+        with pytest.raises(isa.AssemblyError, match=r"plain\.asm:1:"):
+            isa.assemble(plain, bad, filename="plain.asm")
+
+
+def test_preprocessor_elsif_elif_logic_defined_comments_and_labels(tmp_path):
+    mcu = _base_mcu()
+    mcu.dialect(
+        allow_double_eq_const=True,
+        comment_prefixes=(";", "//"),
+        char_literals=True,
+    )
+
+    @mcu.instr("0001 iiii", syntax="ADD {i}", cycles=1)
+    def add(st, i):
+        st.reg["v"] += i
+
+    @mcu.instr("1111 0000", syntax="HLT", cycles=1)
+    def hlt(st):
+        st.halt("done")
+
+    inc = tmp_path / "part;one.inc"
+    inc.write_text("INC_VAL == 3 // included const\n.cell INC_VAL\n", encoding="utf-8")
+
+    src = (
+        "FLAG == 1 // double eq const\n"
+        ".if(0)\n"
+        ".cell 99\n"
+        ".elsif(defined(FLAG) && (FLAG == 2 || FLAG == 1))\n"
+        ".include 'part;one.inc' // comment after quoted include\n"
+        ".elif(1)\n"
+        ".cell 88\n"
+        ".endif\n"
+        "start:: // exported label\n"
+        "next : ADD ';' & 0x0F ; char literal semicolon before comment\n"
+        "tail :: HLT // space and double colon\n"
+    )
+    img = isa.assemble(
+        mcu, src, filename=str(tmp_path / "main.asm"), include_paths=[tmp_path]
+    )
+    assert img.cells == {0: 3, 1: 0x1B, 2: 0xF0}
+    assert img.symbols == {"start": 1, "next": 1, "tail": 2}
+    assert img.constants == {"FLAG": 1, "INC_VAL": 3}
+
+    # Unmatched apostrophe in comment/token must not swallow line comment
+    assert isa.assemble(mcu, "ADD 1 ; AF' note\nHLT").cells == {0: 0x11, 1: 0xF0}
+
+    # Bundle replay after deleting include file
+    bundle = tmp_path / "pre.isa.json"
+    img.save(bundle)
+    inc.unlink()
+    assert isa.Assembly.load(mcu, bundle).cells == img.cells
+
+    # == const disabled by default
+    plain = _base_mcu("plain")
+
+    @plain.instr("1111 0000", syntax="HLT", cycles=1)
+    def p_hlt(st):
+        st.halt("done")
+
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:"):
+        isa.assemble(plain, "A == 1\nHLT", filename="bad.asm")
+
+    with pytest.raises(isa.MCUDefinitionError):
+        isa.AssemblerDialect(comment_prefixes=("bad prefix",))
+    with pytest.raises(isa.MCUDefinitionError):
+        isa.AssemblerDialect(comment_prefixes=("'",))
+
+
+def test_set_reassignment_dotless_directives_and_encodings(tmp_path):
+    mcu = _base_mcu()
+    mcu.dialect(
+        allow_dotless_directives=True,
+        source_encodings=("utf-8-sig", "cp950"),
+    )
+
+    @mcu.instr("0001 iiii", syntax="ADD {i}", cycles=1)
+    def add(st, i):
+        st.reg["v"] += i
+
+    @mcu.instr("1111 0000", syntax="HLT", cycles=1)
+    def hlt(st):
+        st.halt("done")
+
+    inc_path = tmp_path / "cp950.inc"
+    inc_path.write_bytes("; 繁體中文 Big5 註解\n.set STEP, 2\nDB STEP\n".encode("cp950"))
+
+    main_path = tmp_path / "main.asm"
+    main_text = (
+        "; 繁體中文主檔註解\n"
+        "ORG 2\n"
+        'INCLUDE "cp950.inc"\n'
+        "IF defined(STEP) && STEP == 2\n"
+        "STEP SET STEP + 3\n"
+        "ELSIF 1\n"
+        "DB 99\n"
+        "ELSE\n"
+        "DB 77\n"
+        "ENDIF\n"
+        "else: ADD STEP\n"
+        "org : HLT\n"
+    )
+    main_path.write_bytes(main_text.encode("cp950"))
+
+    img = _assemble_file(mcu, main_path)
+    assert img.cells == {2: 2, 3: 0x15, 4: 0xF0}
+    assert img.symbols == {"else": 3, "org": 4}
+    assert img.constants == {"STEP": 5}
+
+    bundle = tmp_path / "cp950.isa.json"
+    img.save(bundle)
+    inc_path.unlink()
+    main_path.unlink()
+    restored = isa.Assembly.load(mcu, bundle)
+    assert restored.cells == img.cells
+
+    # .set Pass 1/2 snapshot isolation across reassigned instructions
+    snap_img = isa.assemble(mcu, ".set X, 1\nADD X\n.set X, 2\nADD X\nHLT")
+    assert snap_img.cells == {0: 0x11, 1: 0x12, 2: 0xF0}
+    assert snap_img.constants == {"X": 2}
+
+    # .set cannot overwrite immutable EQU or label
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:2:.*duplicate"):
+        isa.assemble(mcu, "C EQU 1\n.set C, 2\nHLT", filename="bad.asm")
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:2:.*duplicate"):
+        isa.assemble(mcu, "L: HLT\nL SET 2", filename="bad.asm")
+    # Immutable EQU cannot read mutable .set
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:2:"):
+        isa.assemble(mcu, ".set S, 1\nC EQU S\nHLT", filename="bad.asm")
+
+    with pytest.raises(isa.MCUDefinitionError):
+        isa.AssemblerDialect(source_encodings=("no_such_codec_xyz",))
+
+
+def test_slash_division_current_addr_low_high_and_data_directives(tmp_path):
+    mcu = _base_mcu(size=64)
+    mcu.dialect(
+        allow_slash_division=True,
+        current_addr_symbol="$",
+        endian="little",
+    )
+
+    @mcu.instr("0001 iiii", syntax="ADD {i}", cycles=1)
+    def add(st, i):
+        st.reg["v"] += i
+
+    @mcu.instr("1111 0000", syntax="HLT", cycles=1)
+    def hlt(st):
+        st.halt("done")
+
+    src = (
+        "START:\n"
+        ".byte \"OK\", 0\n"
+        "LEN EQU $ - START\n"
+        ".align 4, 0xAA\n"
+        ".word 0x1234\n"
+        ".cell low(TARGET), high(TARGET), (7 / 2), (-7 / 2) & 0xFF, (-7 // 2) & 0xFF\n"
+        ".org 0x30\n"
+        "TARGET: HLT\n"
+    )
+    img = isa.assemble(mcu, src, filename="expr.asm")
+    assert img.cells == {
+        0: ord("O"),
+        1: ord("K"),
+        2: 0,
+        3: 0xAA,  # aligned from 3 to 4
+        4: 0x34,  # .word 0x1234 little-endian
+        5: 0x12,
+        6: 0x30,  # low(0x0030)
+        7: 0x00,  # high(0x0030)
+        8: 3,  # 7 / 2
+        9: 0xFD,  # -7 / 2 == -3 -> & 0xFF = 253
+        10: 0xFC,  # -7 // 2 == -4 -> & 0xFF = 252
+        0x30: 0xF0,
+    }
+    assert img.constants == {"LEN": 3}
+
+    # Test "." as current_addr_symbol with dotted operand name
+    mcu_dot = _base_mcu("dot")
+    mcu_dot.dialect(current_addr_symbol=".")
+
+    @mcu_dot.instr(
+        "0001 rrrr",
+        syntax="REG {r}",
+        cycles=1,
+        operands={"r": isa.Operand(names={"r0.3": 3})},
+    )
+    def reg_op(st, r):
+        st.reg["v"] = r
+
+    @mcu_dot.instr("1111 0000", syntax="HLT", cycles=1)
+    def dot_hlt(st):
+        st.halt("done")
+
+    dot_img = isa.assemble(mcu_dot, "REG r0.3\n.cell . + 2\nHLT")
+    assert dot_img.cells == {0: 0x13, 1: 3, 2: 0xF0}
+
+    # Negative checks
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*division by zero"):
+        isa.assemble(mcu, ".cell 1 / 0", filename="bad.asm")
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*non-ASCII"):
+        isa.assemble(mcu, '.db "中文"', filename="bad.asm")
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*alignment"):
+        isa.assemble(mcu, ".align 0", filename="bad.asm")
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*range"):
+        isa.assemble(mcu, ".align 1, 256\nHLT", filename="bad.asm")
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*layout"):
+        isa.assemble(mcu, ".org LATER\nLATER EQU $\nHLT", filename="bad.asm")
+
+
+def test_mcu_defaults_and_cli_overrides(tmp_path, capsys):
+    mcu_path = tmp_path / "mcu_def.py"
+    mcu_path.write_text(
+        """from rpkbin.isasim import MCU
+
+mcu = MCU("defaults_demo")
+mcu.space("prog", cell_bits=8, size=32, access="ro", reset_state="uninitialized", init=0, is_program=True)
+mcu.reg("pc", bits=8, reset=0, is_pc=True)
+mcu.reg("v", bits=8, reset=0)
+for p in ("on_undefined_opcode", "on_out_of_range", "on_write_to_readonly", "on_uninitialized_read"):
+    getattr(mcu, p)("stop")
+
+mcu.dialect(endian="little", case_sensitive_names=False, source_encodings=("utf-8-sig", "cp950"))
+
+@mcu.instr("0001 iiii", syntax="ADD {i}", cycles=1)
+def add(st, i):
+    st.reg["v"] = i
+
+@mcu.instr("1111 0000", syntax="HLT", cycles=1)
+def hlt(st):
+    st.halt("done")
+""",
+        encoding="utf-8",
+    )
+    mcu = isa.load_mcu(mcu_path)
+    src = tmp_path / "prog.asm"
+    src.write_bytes("Start: ADD val\nVal EQU 4\n.dw 0x1234\nHLT\n".encode("cp950"))
+
+    # Default assemble uses MCU endian="little" and case_sensitive_names=False
+    img = _assemble_file(mcu, src)
+    assert img.cells == {0: 0x14, 1: 0x34, 2: 0x12, 3: 0xF0}
+
+    # Explicit override back to case-sensitive fails on Val vs val
+    with pytest.raises(isa.AssemblyError, match="unknown name"):
+        isa.assemble(mcu, src.read_text(encoding="cp950"), case_sensitive_names=True)
+
+    # Assembly.from_external inherits MCU case_sensitive_names=False when omitted
+    ext = isa.Assembly.from_external(
+        mcu,
+        cells={0: 0xF0},
+        sources={"m.asm": "HLT\n"},
+        main_key="m.asm",
+        symbols={"Main": 0},
+        constants={"K": 1},
+    )
+    assert ext._case_sensitive_names is False
+    with pytest.raises(isa.AssemblyError, match="duplicate"):
+        isa.Assembly.from_external(
+            mcu,
+            cells={0: 0xF0},
+            sources={"m.asm": "HLT\n"},
+            main_key="m.asm",
+            symbols={"Main": 0, "main": 0},
+        )
+
+    # CLI assemble uses MCU defaults when omitted
+    out = tmp_path / "out.isa.json"
+    assert cli_main(["assemble", str(mcu_path), str(src), "-o", str(out)]) == 0
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["options"]["endian"] == "little"
+    assert payload["options"]["case_sensitive_names"] is False
+
+    # CLI --case-sensitive overrides MCU default and fails on val/Val mismatch
+    assert (
+        cli_main(["assemble", str(mcu_path), str(src), "--case-sensitive", "-o", str(tmp_path / "x.isa.json")])
+        == 2
+    )
+    assert "unknown name" in capsys.readouterr().err
+
+    # CLI rejects combining --case-sensitive and --case-insensitive
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["assemble", str(mcu_path), str(src), "--case-sensitive", "--case-insensitive"])
+    assert exc.value.code == 2
+
+    # CLI rejects --case-sensitive on image input
+    with pytest.raises(SystemExit) as exc2:
+        cli_main(["run", str(mcu_path), str(out), "--max-steps", "4", "--case-sensitive"])
+    assert exc2.value.code == 2
+
+
+def test_isa_hash_changes_for_every_new_declaration_field():
+    def build(**kwargs):
+        m = _base_mcu()
+        if "dialect" in kwargs:
+            m.dialect(**kwargs["dialect"])
+        op = kwargs.get("operand", isa.Operand())
+        syn = kwargs.get("syntax", "OP {a}")
+
+        @m.instr("0001 aaaa", syntax=syn, cycles=1, operands={"a": op})
+        def op_fn(st, a):
+            pass
+
+        if "pseudo" in kwargs:
+            m.pseudo(*kwargs["pseudo"])
+        m._validate()
+        return _isa_hash(m)
+
+    base = build()
+    assert build(syntax=("OP {a}", "ALT {a}")) != base
+    assert build(operand=isa.Operand(scale=2)) != base
+    assert build(operand=isa.Operand(bias=1)) != base
+    assert build(pseudo=("Z", "OP 0")) != base
+    assert build(dialect={"suffix_radix": True}) != base
+    assert build(dialect={"suffix_radix": True, "allow_alpha_leading_hex": True}) != build(
+        dialect={"suffix_radix": True}
+    )
+    assert build(dialect={"prefix_radix": True}) != base
+    assert build(dialect={"char_literals": True}) != base
+    assert build(dialect={"allow_const_hash_prefix": True}) != base
+    assert build(dialect={"allow_double_eq_const": True}) != base
+    assert build(dialect={"allow_dotless_directives": True}) != base
+    assert build(dialect={"allow_slash_division": True}) != base
+    assert build(dialect={"current_addr_symbol": "$"}) != base
+    assert build(dialect={"comment_prefixes": (";", "//")}) != base
+    assert build(dialect={"source_encodings": ("utf-8-sig", "cp950")}) != base
+    assert build(dialect={"endian": "little"}) != base
+    assert build(dialect={"case_sensitive_names": False}) != base
+
+
+def test_alpha_leading_hex_and_single_quoted_db_strings(tmp_path):
+    with pytest.raises(isa.MCUDefinitionError, match="suffix_radix=True"):
+        isa.AssemblerDialect(allow_alpha_leading_hex=True)
+
+    mcu = _base_mcu(cell_bits=16, size=256)
+    mcu.reg("a", bits=8, reset=0)
+    mcu.dialect(
+        suffix_radix=True,
+        allow_alpha_leading_hex=True,
+        allow_const_hash_prefix=True,
+        char_literals=True,
+    )
+
+    @mcu.instr(
+        "0001 000 r iiiiiiii",
+        syntax="MOV {r}, #{i}",
+        cycles=1,
+        operands={"r": isa.Operand(names={"ah": 0, "al": 1})},
+    )
+    def mov(st, r, i):
+        st.reg["v" if r else "a"] = i & 0xFF
+
+    @mcu.instr("1111 0000 0000 0000", syntax="HLT", cycles=1)
+    def hlt(st):
+        st.halt("done")
+
+    src = (
+        "C1 EQU #FFh\n"
+        "C2 EQU #ffh\n"
+        "C3 = 0xFF\n"
+        ".if FFh == 0xFF && C1 == ffh && low(DEADh) == ADh && high(DEADh) == DEh\n"
+        "MOV ah, #FFh\n"
+        "MOV ah, #ffh\n"
+        "MOV al, #0xFF\n"
+        "MOV al, #0FFh\n"
+        ".endif\n"
+        ".cell ffh, DEADh\n"
+        "HLT\n"
+    )
+    img = isa.assemble(mcu, src, filename="hex.asm")
+    assert img.cells == {
+        0: 0x10FF,
+        1: 0x10FF,
+        2: 0x11FF,
+        3: 0x11FF,
+        4: 0xFF,
+        5: 0xDEAD,
+        6: 0xF000,
+    }
+    bundle = tmp_path / "hex.isa.json"
+    img.save(bundle)
+    assert isa.Assembly.load(mcu, bundle).cells == img.cells
+
+    # Symbol names colliding with alpha-leading hex syntax must fail deterministically.
+    for bad_sym in (
+        "FFh:\nHLT",
+        "ffh EQU 1\nHLT",
+        ".set ah, 1\nHLT",
+        ".ifdef F0h\n.endif\nHLT",
+    ):
+        with pytest.raises(isa.AssemblyError, match="conflicts with alpha-leading hex"):
+            isa.assemble(mcu, bad_sym, filename="bad_sym.asm")
+    with pytest.raises(isa.AssemblyError, match="conflicts with alpha-leading hex"):
+        isa.assemble(mcu, "HLT", defines={"ah": 1}, filename="bad_def.asm")
+
+    # Single-quoted ASCII strings in .db / .byte alongside numeric & char expressions
+    m8 = _base_mcu(size=64)
+    m8.dialect(suffix_radix=True, allow_alpha_leading_hex=True, char_literals=True)
+
+    @m8.instr("1111 0000", syntax="HLT", cycles=1)
+    def hlt8(st):
+        st.halt("done")
+
+    db_img = isa.assemble(
+        m8,
+        ".db 'OK', 0, 'a;b', 'c,d', 'B' - 'A', 'A' + 'B', FFh, ffh, 0xFF\nHLT\n",
+    )
+    assert db_img.cells == {
+        0: ord("O"),
+        1: ord("K"),
+        2: 0,
+        3: ord("a"),
+        4: ord(";"),
+        5: ord("b"),
+        6: ord("c"),
+        7: ord(","),
+        8: ord("d"),
+        9: 1,
+        10: (ord("A") + ord("B")) & 0xFF,
+        11: 0xFF,
+        12: 0xFF,
+        13: 0xFF,
+        14: 0xF0,
+    }
+
+
+def test_audit_regressions_pseudo_conditions_radix_comments_and_events():
+    # 1. 1-to-N pseudo preserves statement start address for $ across Pass 1 and Pass 2
+    m1 = _base_mcu(cell_bits=12, size=512)
+    m1.dialect(current_addr_symbol="$")
+
+    @m1.instr("0001 iiiiiiii", syntax="LDI {i}", cycles=1)
+    def ldi(st, i):
+        st.reg["v"] = i
+
+    @m1.instr(
+        "0010 iiiiiiii",
+        syntax="LDIR {i}",
+        cycles=1,
+        operands={"i": isa.Operand(range=(0, 255))},
+    )
+    def ldir(st, i):
+        st.reg["v"] = i
+
+    @m1.instr("0011 0000 0000", syntax="HLT", cycles=1)
+    def hlt1(st):
+        st.halt("done")
+
+    m1.pseudo("PAIR {x}", ("LDI {x}", "LDI {x}"))
+    m1.pseudo("LD16 {x}", ("LDI low({x})", "LDIR high({x})"))
+    m1.pseudo(
+        "SKIP_PSEUDO {x}",
+        "HLT",
+        operands={"x": isa.Operand(ignored=True)},
+    )
+    img1 = isa.assemble(m1, ".org 0x0FF\nPAIR $\nLD16 $\nSKIP_PSEUDO 1 + 2\n")
+    assert img1.cells == {
+        0x0FF: 0x1FF,
+        0x100: 0x1FF,
+        0x101: 0x101,
+        0x102: 0x201,
+        0x103: 0x300,
+    }
+    with pytest.raises(isa.AssemblyError):
+        isa.assemble(m1, "SKIP_PSEUDO !@#", filename="bad.asm")
+
+    # 2. Short-circuit && / || with defined(), defined(not), 0b / 0o suffix, rejected $0x10/%0b101, and apostrophe comments
+    m2 = _base_mcu(size=32)
+    m2.dialect(suffix_radix=True, prefix_radix=True, char_literals=True)
+
+    @m2.instr("0001 iiii", syntax="ADD {i}", cycles=1)
+    def add2(st, i):
+        st.reg["v"] = i
+
+    @m2.instr(
+        "0010 0000",
+        syntax="INC {reg}",
+        cycles=1,
+        operands={"reg": isa.Operand(fixed=0, names={"A": 0})},
+    )
+    def inc_a(st):
+        st.reg["v"] += 1
+
+    @m2.instr("1111 0000", syntax="HLT", cycles=1)
+    def hlt2(st):
+        st.halt("done")
+
+    cond_src = (
+        ".if defined(UNDEF) && UNDEF == 1\n"
+        ".cell 99\n"
+        ".elsif !defined(UNDEF) || 1 // 0\n"
+        ".cell 0b, 0o\n"
+        ".endif\n"
+        ".if defined(not)\n"
+        "INC A ; EX AF, AF' ; don't\n"
+        ".endif\n"
+        "ADD 1 ; LD A, (HL)' ; don't\n"
+        ".space 27\n"
+        ".align 16\n"
+        ".align 4\n"
+        ".space 0\n"
+        '.db ""\n'
+    )
+    img2 = isa.assemble(m2, cond_src, defines={"not": 1})
+    assert img2.cells == {0: 0, 1: 0, 2: 0x20, 3: 0x11, **{i: 0 for i in range(4, 32)}}
+
+    # Zero-width named operand formats canonically in Event.text (matching disassemble)
+    sim2 = isa.Simulator(m2)
+    sim2.load_cells("prog", {0: 0x20, 1: 0xF0})
+    events: list[isa.Event] = []
+    sim2.subscribe(events.append)
+    sim2.step()
+    assert sim2.disassemble(0)[0][1] == "INC A"
+    assert events[0].text == "INC A"
+
+    # Malformed prefix literals must fail cleanly
+    for bad_num in (".cell $0x10", ".cell %0b101"):
+        with pytest.raises(isa.AssemblyError):
+            isa.assemble(m2, bad_num)
+
+    # Zero-width suffix 0b / 0o still invalid when suffix_radix=False
+    plain = _base_mcu("plain2")
+
+    @plain.instr("1111 0000", syntax="HLT", cycles=1)
+    def p_hlt(st):
+        st.halt("done")
+
+    for bad_zero in (".cell 0b", ".cell 0o"):
+        with pytest.raises(isa.AssemblyError):
+            isa.assemble(plain, bad_zero)
