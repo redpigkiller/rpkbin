@@ -342,6 +342,8 @@ setFetchHandler(async (url, init) => {
       async json() {
         return makeState({
           files: initialFiles,
+          constants: { K: 7 },
+          constants_display: { K: { hex: '0x7', unsigned_str: '7', signed_str: '7' } },
           breakpoints: [],
           pc_lines: [['main.asm', 1]],
           status: { pc: 0, pc_hex: '0x0000', files_version: 'ver-1' },
@@ -360,6 +362,8 @@ setFetchHandler(async (url, init) => {
       status: { pc: 1, pc_hex: '0x0001', steps: 1, files_version: 'ver-1' },
     });
     delete resp.files;
+    delete resp.constants;
+    delete resp.constants_display;
     return { ok: true, status: 200, async json() { return resp; }, async text() { return ''; } };
   }
   if (body.action === 'breakpoint') {
@@ -370,6 +374,8 @@ setFetchHandler(async (url, init) => {
       status: { pc: 1, pc_hex: '0x0001', steps: 1, files_version: 'ver-1' },
     });
     delete resp.files;
+    delete resp.constants;
+    delete resp.constants_display;
     return { ok: true, status: 200, async json() { return resp; }, async text() { return ''; } };
   }
   // reload
@@ -382,6 +388,8 @@ setFetchHandler(async (url, init) => {
             { line: 1, text: 'NOP', addr: 0, addr_hex: '0x0000', cells_hex: '0000', is_instr: true, addresses: [0], bp_cond: null, is_pc: true },
           ],
         },
+        constants: { K: 9 },
+        constants_display: { K: { hex: '0x9', unsigned_str: '9', signed_str: '9' } },
         breakpoints: [],
         pc_lines: [['main.asm', 1]],
         status: { pc: 0, pc_hex: '0x0000', files_version: 'ver-2' },
@@ -393,6 +401,8 @@ setFetchHandler(async (url, init) => {
 
 // Reset cache state before initial fetch
 cachedFiles = null;
+cachedConstants = null;
+cachedConstantsDisplay = null;
 cachedFilesVersion = null;
 await fetchState();
 assert.ok(!seenGetUrls[0].includes('files_version='), 'Initial fetchState must omit files_version');
@@ -402,9 +412,10 @@ assert.equal(cachedFilesVersion, 'ver-1');
 await fetchState();
 assert.ok(seenGetUrls[1].includes('files_version=ver-1'));
 
-// step_in sends files_version and merges cachedFiles + overlay breakpoints/pc_lines
+// step_in sends files_version and merges cachedFiles + cachedConstants + overlay breakpoints/pc_lines
 await act('step_in');
 assert.equal(seenActions[0].files_version, 'ver-1');
+assert.equal(state.constants.K, 7);
 const htmlAfterStep = getEl('asmBody').innerHTML;
 assert.ok(htmlAfterStep.includes('class="asm-row pc-row" id="row-2"'));
 assert.ok(!htmlAfterStep.includes('class="asm-row pc-row" id="row-1"'));
@@ -416,11 +427,12 @@ await new Promise(r => setTimeout(r, 0));
 assert.equal(seenActions[1].action, 'breakpoint');
 assert.equal(seenActions[1].condition, '');
 
-// reload omits files_version, clears highlightCache, and updates cachedFilesVersion to ver-2
+// reload omits files_version, clears highlightCache, and updates cachedFilesVersion + cachedConstants to ver-2
 highlightCache.set('1:STALE', 'stale');
 await act('reload');
 assert.equal(Object.hasOwn(seenActions[2], 'files_version'), false);
 assert.equal(cachedFilesVersion, 'ver-2');
+assert.equal(state.constants.K, 9);
 assert.ok(getEl('asmBody').innerHTML.includes('NOP'));
 assert.equal(highlightCache.has('1:STALE'), false);
 """)

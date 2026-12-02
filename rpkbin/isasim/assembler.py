@@ -382,6 +382,34 @@ def _compile_template(syntax_str, required_fields, allowed_fields, label, source
     return _re.compile("".join(chunks), _re.IGNORECASE)
 
 
+_LEADING_WORD_RE = _re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _leading_mnemonic(syntax_str: str) -> str | None:
+    for literal, field, _, _ in _string.Formatter().parse(syntax_str):
+        trimmed = literal.lstrip()
+        if not trimmed:
+            return None
+        match = _LEADING_WORD_RE.match(trimmed)
+        if match is None:
+            return None
+        if match.end() == len(trimmed) and field is not None:
+            return None
+        return match.group(1).casefold()
+    return None
+
+
+def _index_templates(entries):
+    buckets: dict[str, list] = {}
+    wildcards: list = []
+    for key, entry in entries:
+        if key is None:
+            wildcards.append(entry)
+        else:
+            buckets.setdefault(key, []).append(entry)
+    return buckets, tuple(wildcards)
+
+
 def _template(syntax_str, ins, source):
     allowed = set(ins["letters"]) | set(ins.get("zero_width", ()))
     return _compile_template(
@@ -436,9 +464,16 @@ def _dedup_instruction_matches(matches):
     return deduped
 
 
-def _expand_statement(text, templates, pseudo_templates, source, depth=0):
+def _expand_statement(text, template_index, pseudo_index, source, depth=0):
+    t_buckets, t_wild = template_index
+    p_buckets, p_wild = pseudo_index
+    head_match = _LEADING_WORD_RE.match(text)
+    head = head_match.group(1).casefold() if head_match is not None else None
+    cand_templates = (*t_buckets.get(head, ()), *t_wild) if head is not None else t_wild
+    cand_pseudos = (*p_buckets.get(head, ()), *p_wild) if head is not None else p_wild
+
     real_matches, rejections = [], []
-    for ins, pattern, names in templates:
+    for ins, pattern, names in cand_templates:
         match = pattern.fullmatch(text)
         if match is None:
             continue
@@ -481,7 +516,7 @@ def _expand_statement(text, templates, pseudo_templates, source, depth=0):
     deduped_real = _dedup_instruction_matches(real_matches)
 
     pseudo_matches = []
-    for pseudo, pattern, names in pseudo_templates:
+    for pseudo, pattern, names in cand_pseudos:
         match = pattern.fullmatch(text)
         if match is None:
             continue
@@ -559,7 +594,7 @@ def _expand_statement(text, templates, pseudo_templates, source, depth=0):
         for tmpl in pseudo["compiled_expansion"]:
             sub_text = tmpl.format(**args).strip()
             sub_stmts, sub_extra = _expand_statement(
-                sub_text, templates, pseudo_templates, source, depth=depth + 1
+                sub_text, template_index, pseudo_index, source, depth=depth + 1
             )
             expanded.extend(sub_stmts)
             extra_exprs.extend(sub_extra)
@@ -941,15 +976,21 @@ class Assembly:
             )
             else "isasim-assembly-1"
         )
-        templates = [
-            (ins, _template(syn, ins, context), _operand_names(ins, context))
+        template_index = _index_templates(
+            (
+                _leading_mnemonic(syn),
+                (ins, _template(syn, ins, context), _operand_names(ins, context)),
+            )
             for ins in mcu._instructions
             for syn in ins["syntaxes"]
-        ]
-        pseudo_templates = [
-            (pseudo, _pseudo_template(pseudo, context), _operand_names(pseudo, context))
+        )
+        pseudo_index = _index_templates(
+            (
+                _leading_mnemonic(pseudo["syntax"]),
+                (pseudo, _pseudo_template(pseudo, context), _operand_names(pseudo, context)),
+            )
             for pseudo in mcu._pseudos
-        ]
+        )
         self._source, self._filename = source, filename
         self._endian, self._case_sensitive_names = endian, case_sensitive_names
         self._isa_hash = _isa_hash(mcu)
@@ -1041,7 +1082,7 @@ class Assembly:
             else:
                 stmt_addr = addr
                 expanded_stmts, extra_exprs = _expand_statement(
-                    text, templates, pseudo_templates, context
+                    text, template_index, pseudo_index, context
                 )
                 snap_sets = dict(context.set_values) if context.set_values else None
                 sub_items = []

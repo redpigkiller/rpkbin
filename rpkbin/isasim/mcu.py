@@ -442,6 +442,43 @@ class MCUDescription:
     thread_selector: str | None = None
 
 
+def _build_decode_tree(instructions, cell_bits):
+    if len(instructions) <= 4:
+        return list(instructions)
+    best_mask = 0
+    best_split = None
+    best_score = (len(instructions), 2 * len(instructions))
+    for bit in range(cell_bits - 1, -1, -1):
+        bit_mask = 1 << bit
+        zeros = [
+            ins
+            for ins in instructions
+            if (ins["masks"][0][0] & bit_mask) == 0
+            or (ins["masks"][0][1] & bit_mask) == 0
+        ]
+        ones = [
+            ins
+            for ins in instructions
+            if (ins["masks"][0][0] & bit_mask) == 0
+            or (ins["masks"][0][1] & bit_mask) != 0
+        ]
+        worst = max(len(zeros), len(ones))
+        if worst >= len(instructions):
+            continue
+        score = (worst, len(zeros) + len(ones))
+        if score < best_score:
+            best_score = score
+            best_mask = bit_mask
+            best_split = (zeros, ones)
+    if best_split is None:
+        return list(instructions)
+    return (
+        best_mask,
+        _build_decode_tree(best_split[0], cell_bits),
+        _build_decode_tree(best_split[1], cell_bits),
+    )
+
+
 def _description_text(value):
     # Keep the string value without retaining attributes on a scalar subclass.
     return str.__str__(value if isinstance(value, str) else str(value))
@@ -458,6 +495,7 @@ class MCU:
         self._aliases = {}
         self._mem_aliases: dict[str, MemAliasInfo] = {}
         self._instructions = []
+        self._decode_root = []
         self._pseudos: list[dict[str, object]] = []
         self._dialect: AssemblerDialect = _DEFAULT_DIALECT
         self._policies = {}
@@ -1164,6 +1202,7 @@ class MCU:
                         (left["name"], right["name"]),
                         "disjoint fixed bits",
                     )
+        self._decode_root = _build_decode_tree(self._instructions, cell_bits)
         for pseudo in self._pseudos:
             syn = pseudo["syntax"]
             if not isinstance(syn, str) or not syn:

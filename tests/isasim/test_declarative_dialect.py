@@ -1067,3 +1067,91 @@ def test_audit_regressions_pseudo_conditions_radix_comments_and_events():
     for bad_zero in (".cell 0b", ".cell 0o"):
         with pytest.raises(isa.AssemblyError):
             isa.assemble(plain, bad_zero)
+
+
+def test_mnemonic_bucket_and_decode_decision_tree():
+    m = _base_mcu("large_isa", cell_bits=12, size=128)
+
+    for opc in range(60):
+        pat = f"{opc:06b} iiiiii"
+
+        def _register_op(code):
+            @m.instr(pat, syntax=f"OP_{code} {{i}}", name=f"op_{code}", cycles=1)
+            def _op(st, i):
+                st.reg["v"] = (code << 6) | i
+
+        _register_op(opc)
+
+    @m.instr("111100 iiiiii", syntax="GEN {i}", name="gen", cycles=1)
+    def gen_fn(st, i):
+        st.reg["v"] = 0x1000 | i
+
+    @m.instr(
+        "111100 000001",
+        syntax="SPEC",
+        name="spec",
+        cycles=1,
+        overrides=("gen",),
+    )
+    def spec_fn(st):
+        st.reg["v"] = 0x2222
+
+    @m.instr("111101 000000 aaaaaaaaaaaa", syntax="WIDE {a}", name="wide", cycles=2)
+    def wide_fn(st, a):
+        st.reg["v"] = a
+
+    @m.instr("111110 000001", syntax="MOV.W {i}", name="mov_w", cycles=1, operands={"i": isa.Operand(fixed=7)})
+    def mov_w(st):
+        st.reg["v"] = 0x777
+
+    @m.instr("111110 000010", syntax="GLUE{i}", name="glue", cycles=1, operands={"i": isa.Operand(fixed=3)})
+    def glue(st):
+        st.reg["v"] = 0x333
+
+    @m.instr("111111 000000", syntax="HLT", name="hlt", cycles=1)
+    def hlt(st):
+        st.halt("done")
+
+    m.pseudo("PAIR {x}", ("OP_0 {x}", "OP_59 {x}"))
+
+    m._validate()
+    assert isinstance(m._decode_root, tuple)
+
+    src = (
+        "PAIR 5\n"
+        "OP_37 12\n"
+        "GEN 3\n"
+        "SPEC\n"
+        "WIDE 0xABC\n"
+        "MOV.W 7\n"
+        "GLUE3\n"
+        "HLT\n"
+    )
+    img = isa.assemble(m, src, filename="big.asm")
+    sim = isa.Simulator(m)
+    sim.load_assembly(img)
+
+    assert sim.disassemble(0, 8) == [
+        (0, "OP_0 5", 1),
+        (1, "OP_59 5", 1),
+        (2, "OP_37 12", 1),
+        (3, "GEN 3", 1),
+        (4, "SPEC", 1),
+        (5, "WIDE 2748", 2),
+        (7, "MOV.W 7", 1),
+        (8, "GLUE3", 1),
+    ]
+    assert sim.disassemble(9, 1) == [(9, "HLT", 1)]
+
+    expected_v = [5, (59 << 6) | 5, (37 << 6) | 12, 0x1003, 0x2222, 0xABC, 0x777, 0x333]
+    for want in expected_v:
+        res = sim.step()
+        assert res.stop_reason == "step_done"
+        assert sim.read("v") == want
+    res_end = sim.step()
+    assert res_end.stop_reason == "halted"
+
+    # Undefined opcode inside large tree still stops cleanly
+    sim.reset()
+    sim.load_cells("prog", {0: 0b111110_111111})
+    assert sim.step().stop_reason == "undefined_opcode"

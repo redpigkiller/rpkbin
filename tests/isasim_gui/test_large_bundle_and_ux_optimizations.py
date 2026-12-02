@@ -81,41 +81,47 @@ def _invoke_handler(
 
 
 def test_item1_incremental_files_version_and_reload(tmp_path: Path):
-    asm = _write_asm(tmp_path, "LDI r0, 1\nLDI r1, 2\nHLT\n")
+    asm = _write_asm(tmp_path, "K EQU 7\nLDI r0, K\nLDI r1, 2\nHLT\n")
     session = DebugSession(TOY_A, asm)
     main_key = session._program.main
 
-    # Direct Python get_state() without files_version always includes "files"
+    # Direct Python get_state() without files_version always includes "files" and "constants"
     st_direct = session.get_state()
     assert st_direct["files_unchanged"] is False
     assert "files" in st_direct
+    assert st_direct["constants"] == {"K": 7}
+    assert st_direct["constants_display"]["K"]["hex"] == "0x7"
     assert st_direct["status"]["files_version"] == 1
-    assert st_direct["pc_lines"] == [[main_key, 1]]
+    assert st_direct["pc_lines"] == [[main_key, 2]]
     assert st_direct["breakpoints"] == []
 
-    # Matching files_version omits "files" and returns files_unchanged=True
+    # Matching files_version omits "files" and "constants" and returns files_unchanged=True
     st_cached = session.get_state(files_version=1)
     assert st_cached["files_unchanged"] is True
     assert "files" not in st_cached
-    assert st_cached["pc_lines"] == [[main_key, 1]]
+    assert "constants" not in st_cached
+    assert "constants_display" not in st_cached
+    assert st_cached["pc_lines"] == [[main_key, 2]]
 
-    # /api/state?files_version=1 omits "files"
+    # /api/state?files_version=1 omits "files" and "constants"
     code, body = _invoke_handler(session, "GET", "/api/state?files_version=1")
     assert code == 200
     assert body["files_unchanged"] is True
     assert "files" not in body
+    assert "constants" not in body
 
     # /api/action step_in + breakpoint with files_version=1 updates pc_lines & breakpoints without "files"
     code, body = _invoke_handler(
         session,
         "POST",
         "/api/action",
-        {"action": "breakpoint", "file": main_key, "line": 2, "condition": "r0 == 1", "files_version": 1},
+        {"action": "breakpoint", "file": main_key, "line": 3, "condition": "r0 == 7", "files_version": 1},
     )
     assert code == 200
     assert body["files_unchanged"] is True
     assert "files" not in body
-    assert body["breakpoints"] == [{"file": main_key, "line": 2, "condition": "r0 == 1"}]
+    assert "constants" not in body
+    assert body["breakpoints"] == [{"file": main_key, "line": 3, "condition": "r0 == 7"}]
 
     code, body = _invoke_handler(
         session,
@@ -126,15 +132,16 @@ def test_item1_incremental_files_version_and_reload(tmp_path: Path):
     assert code == 200
     assert body["files_unchanged"] is True
     assert "files" not in body
-    assert body["pc_lines"] == [[main_key, 2]]
+    assert body["pc_lines"] == [[main_key, 3]]
 
-    # Direct step_in() without client_files_version still includes "files"
+    # Direct step_in() without client_files_version still includes "files" and "constants"
     st_step = session.step_in()
     assert st_step["files_unchanged"] is False
     assert "files" in st_step
+    assert st_step["constants"] == {"K": 7}
 
-    # reload() bumps files_version and sends full "files" even when client sent old files_version=1
-    asm.write_text("LDI r0, 9\nLDI r1, 2\nHLT\n", encoding="utf-8")
+    # reload() bumps files_version and sends full "files" + updated "constants"
+    asm.write_text("K EQU 9\nLDI r0, K\nLDI r1, 2\nHLT\n", encoding="utf-8")
     code, body = _invoke_handler(
         session,
         "POST",
@@ -145,7 +152,8 @@ def test_item1_incremental_files_version_and_reload(tmp_path: Path):
     assert body["status"]["files_version"] == 2
     assert body["files_unchanged"] is False
     assert "files" in body
-    assert "LDI r0, 9" in body["files"][main_key][0]["text"]
+    assert body["constants"] == {"K": 9}
+    assert "LDI r0, K" in body["files"][main_key][1]["text"]
 
 
 def test_item2_large_memory_pagination_jump_and_default_filter(tmp_path: Path):

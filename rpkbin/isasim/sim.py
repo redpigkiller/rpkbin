@@ -625,10 +625,12 @@ class Simulator(_External, _Debug, _Snapshots, _Loaders):
         self._external_set(target, value, "poke")
 
     def _decode(self, pc, peek=False):
-        remaining = self._mcu._instructions
+        if not self._mcu._instructions:
+            return None, (), {}
+        remaining = None
         cells = []
         index = 0
-        while remaining:
+        while index == 0 or remaining:
             if peek:
                 addr = pc + index
                 if not 0 <= addr < self._mcu._spaces[self._mcu._program]["size"]:
@@ -637,6 +639,11 @@ class Simulator(_External, _Debug, _Snapshots, _Loaders):
             else:
                 cell = self._mem_read(self._mcu._program, pc + index, fetch=True)
             cells.append(cell)
+            if index == 0:
+                node = self._mcu._decode_root
+                while type(node) is tuple:
+                    node = node[2] if (cell & node[0]) else node[1]
+                remaining = node
             candidates, complete = [], []
             for ins in remaining:
                 mask, expected = ins["masks"][index]

@@ -392,6 +392,18 @@ class _Program:
                     for addr in srow["addresses"]:
                         addr_to_lines.setdefault(addr, []).append((fname, line_num))
             self.addr_to_lines = addr_to_lines
+            constants_data: dict[str, int | None] = {}
+            constants_display: dict[str, dict[str, str | None]] = {}
+            for cname, cval in self.image.constants.items():
+                json_cval, dec_str = _json_decimal(cval)
+                constants_data[cname] = json_cval
+                constants_display[cname] = {
+                    "hex": _format_const_hex(cval),
+                    "unsigned_str": dec_str if cval >= 0 else None,
+                    "signed_str": dec_str,
+                }
+            self.constants_data = constants_data
+            self.constants_display = constants_display
         else:
             self.registers = preloaded.registers
             self.spaces = preloaded.spaces
@@ -403,6 +415,8 @@ class _Program:
             self.main = preloaded.main
             self.rows = preloaded.rows
             self.addr_to_lines = preloaded.addr_to_lines
+            self.constants_data = preloaded.constants_data
+            self.constants_display = preloaded.constants_display
 
     def run_setup(self, script: Path | None) -> None:
         if script is not None:
@@ -1845,17 +1859,6 @@ class DebugSession:
                     ma_item["device"] = True
                 mem_aliases_data.append(ma_item)
 
-        constants_data: dict[str, int | None] = {}
-        constants_display: dict[str, dict[str, str | None]] = {}
-        for cname, cval in program.image.constants.items():
-            json_cval, dec_str = _json_decimal(cval)
-            constants_data[cname] = json_cval
-            constants_display[cname] = {
-                "hex": _format_const_hex(cval),
-                "unsigned_str": dec_str if cval >= 0 else None,
-                "signed_str": dec_str,
-            }
-
         # Trace (last 30 events, newest first)
         trace = []
         for ev in reversed(program.events):
@@ -1921,8 +1924,6 @@ class DebugSession:
             "registers": registers,
             "aliases": aliases_data,
             "mem_aliases": mem_aliases_data,
-            "constants": constants_data,
-            "constants_display": constants_display,
             "watchpoints": [
                 {"id": number, "target": target, "kind": kind, "condition": condition}
                 for number, (target, kind, condition) in self._watchpoints.items()
@@ -1947,4 +1948,7 @@ class DebugSession:
         }
         if files_data is not None:
             result["files"] = files_data
+        if send_files:
+            result["constants"] = program.constants_data
+            result["constants_display"] = program.constants_display
         return result

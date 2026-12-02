@@ -1882,6 +1882,8 @@ let modalOpenerEl = null;
 let condPopoverOpenerEl = null;
 const hiddenRegs = new Set();
 let cachedFiles = null;
+let cachedConstants = null;
+let cachedConstantsDisplay = null;
 let cachedFilesVersion = null;
 let bpByFile = new Map();
 let pcLinesByFile = new Map();
@@ -2145,11 +2147,23 @@ function mergeCachedFiles(data) {
   if (!data || typeof data !== 'object') return;
   if (data.files && typeof data.files === 'object') {
     cachedFiles = data.files;
+    cachedConstants =
+      data.constants && typeof data.constants === 'object' ? data.constants : {};
+    cachedConstantsDisplay =
+      data.constants_display && typeof data.constants_display === 'object'
+        ? data.constants_display
+        : {};
     cachedFilesVersion = (data.status && data.status.files_version !== undefined)
       ? data.status.files_version
       : null;
   } else if (data.files_unchanged && cachedFiles) {
     data.files = cachedFiles;
+    if (data.constants === undefined && cachedConstants !== null) {
+      data.constants = cachedConstants;
+    }
+    if (data.constants_display === undefined && cachedConstantsDisplay !== null) {
+      data.constants_display = cachedConstantsDisplay;
+    }
   }
 }
 
