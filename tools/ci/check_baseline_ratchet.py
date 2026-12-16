@@ -93,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.skip_typecheck:
         completed = subprocess.run(
-            ["basedpyright"],
+            ["basedpyright", "--baselinemode=discard"],
             cwd=repo_root,
             text=True,
             encoding="utf-8",
