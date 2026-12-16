@@ -1154,7 +1154,7 @@ class VariableInspectorWidget(QFrame):
     def _clear_bit_cells(self) -> None:
         while self.bit_grid_layout.count():
             item = self.bit_grid_layout.takeAt(0)
-            w = item.widget()
+            w = item.widget() if item is not None else None
             if w is not None:
                 w.deleteLater()
         self._bit_cells.clear()

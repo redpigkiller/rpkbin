@@ -535,7 +535,7 @@ class SettingsDialog(QDialog):
 
         while self.custom_groups_layout.count():
             item = self.custom_groups_layout.takeAt(0)
-            w = item.widget()
+            w = item.widget() if item is not None else None
             if w is not None:
                 w.hide()
                 w.setParent(None)

@@ -353,6 +353,8 @@ class CalculatorWindow(QMainWindow):
                 loading.deleteLater()
         for index in range(self.stack.count()):
             child = self.stack.widget(index)
+            if child is None:
+                continue
             policy = QSizePolicy.Policy.Preferred if child is page else QSizePolicy.Policy.Ignored
             child.setSizePolicy(policy, policy)
             child.setEnabled(child is page)
@@ -388,7 +390,10 @@ class CalculatorWindow(QMainWindow):
             self.simple.layout().activate()
             self.simple.updateGeometry()
         self.stack.updateGeometry()
-        layout = self.centralWidget().layout()
+        central = self.centralWidget()
+        layout = central.layout() if central is not None else None
+        if layout is None:
+            return
         layout.invalidate()
         layout.activate()
         min_sz = layout.minimumSize()

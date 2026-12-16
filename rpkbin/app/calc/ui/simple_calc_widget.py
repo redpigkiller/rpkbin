@@ -3714,7 +3714,7 @@ class SimpleCalcWidget(QWidget):
     def _clear_layout(self, layout: QVBoxLayout):
         while layout.count() > 1:
             item = layout.takeAt(0)
-            w = item.widget()
+            w = item.widget() if item is not None else None
             if w is not None:
                 w.hide()
                 w.setParent(None)
