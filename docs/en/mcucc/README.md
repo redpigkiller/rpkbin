@@ -19,11 +19,14 @@ Installing the package exposes the `rpk-mcucc` console command alongside `python
 ### Syntax
 
 ```text
-rpk-mcucc [-h] [-V] {compile,verify,lint-target,check-forms} ...
+rpk-mcucc [-h] [-V] {compile,verify,lint-target,check-forms,probe-flags,superopt,synth} ...
 rpk-mcucc lint-target target
 rpk-mcucc check-forms target [--seeds N]
-rpk-mcucc compile source --target TARGET --spill-pool SPACE:LO-HI [--park-depth N] [--park-policy {smallest,stack_first,slot_first}] [--no-comments] [-o OUTPUT | --output OUTPUT] [--report]
-rpk-mcucc verify source --target TARGET --spill-pool SPACE:LO-HI --window WINDOW [--park-depth N] [--park-policy {smallest,stack_first,slot_first}] [--inputs N] [--seed S]
+rpk-mcucc compile source --target TARGET --spill-pool SPACE:LO-HI [--park-depth N] [--park-policy {smallest,stack_first,slot_first}] [--pool-overlay] [--split-live-ranges] [--disable-form NAME] [--no-comments] [--source-lines] [-o OUTPUT | --output OUTPUT] [--report]
+rpk-mcucc verify source --target TARGET --spill-pool SPACE:LO-HI --window WINDOW [--park-depth N] [--park-policy {smallest,stack_first,slot_first}] [--pool-overlay] [--split-live-ranges] [--disable-form NAME] [--inputs N] [--seed S]
+rpk-mcucc probe-flags target [--form ID ...] [--seeds N]
+rpk-mcucc superopt target --width {8,16} --in-regs A,B --out-reg R --expr EXPR [--max-len N] [--seeds N]
+rpk-mcucc synth target [--max-len N] [--seeds N]
 python -m rpkbin.mcucc ...
 ```
 
@@ -49,7 +52,7 @@ python -m rpkbin.mcucc verify rpkbin/mcucc/examples/program.py.txt --target rpkb
 Output:
 
 ```text
-python -m rpkbin.mcucc 0.3.0
+python -m rpkbin.mcucc 0.7.0
 c9 skipped: out_of_space=0 ret_not_fit=0
 verified: forms
 {"functions": {"add2": {"bytes": 2, "clobbers": ["a", "b"], "slots": [], "findings": [], "verified": true}}}
@@ -76,6 +79,10 @@ rpk-mcucc verify source.py --target target.py --spill-pool data:0x60-0x6f --wind
 | `--spill-pool SPACE:LO-HI` | (none) | required (`compile`, `verify`) | Inclusive compiler-reserved range in one data space (`SPACE:LO-HI`, decimal or `0x` hex). Rejects more than one data space. |
 | `--park-depth N` | (none) | `0` | Maximum simultaneous stack `push` count allowed across register parking, `preserves`, call saves, and module callees (`0` disables parking). |
 | `--park-policy {smallest,stack_first,slot_first}` | (none) | `smallest` | Variant selection when `--park-depth > 0`: `smallest` picks fewer bytes (ties keep unparked), `stack_first` picks the parked variant if unparked used spill slots, `slot_first` keeps the unparked variant. |
+| `--source-lines` | (none) | `False` | (`compile`) Add source line comments to emitted assembly. |
+| `--pool-overlay` | (none) | `False` | (`compile`, `verify`) Let spill slots with disjoint lifetimes share pool cells. |
+| `--split-live-ranges` | (none) | `False` | (`compile`, `verify`) Enable live-range splitting during allocation. |
+| `--disable-form NAME` | (none) | none | (`compile`, `verify`) Repeatable. Ignore forms whose `Form.id` or `Form.op` equals `NAME` without modifying the target file. Unknown names raise `ConfigError` (exit `2`). |
 | `--no-comments` | (none) | `False` | (`compile`) Omit function header comments (`bytes`, `clobbers`, `slots`) from emitted assembly. |
 | `-o OUTPUT`, `--output OUTPUT` | (none) | `None` (stdout) | (`compile`) Write UTF-8 assembly with LF (`\n`) line endings to `OUTPUT`. An empty path raises `ConfigError` (exit `2`). |
 | `--report` | (none) | `False` | (`compile`) Write JSON `CompileResult.report()` to stderr. |
@@ -105,7 +112,7 @@ from rpkbin.mcucc.diff import run_differential
 from rpkbin.mcucc.lang import run_reference
 from rpkbin.mcucc.cli import main
 
-config = CompileConfig(spill_pool, comments, *, park_depth=0, park_policy="smallest")
+config = CompileConfig(spill_pool, comments, *, park_depth=0, park_policy="smallest", source_lines=False, apply_rewrites=True, pool_overlay=False, split_live_ranges=False, disabled_forms=())
 result = compile_source(source, target, config, filename="<source>")
 result = compile_file(path, target, config)
 report_dict = result.report()
@@ -121,7 +128,7 @@ exit_code = main(argv=None)
 
 ### Description
 
-- `CompileConfig(spill_pool, comments, *, park_depth=0, park_policy="smallest")` validates compilation settings and freezes a shallow copy of `spill_pool` as a `MappingProxyType`. Pass `{}` for `spill_pool` to compile without spill slots.
+- `CompileConfig(spill_pool, comments, *, park_depth=0, park_policy="smallest", source_lines=False, apply_rewrites=True, pool_overlay=False, split_live_ranges=False, disabled_forms=())` validates compilation settings and freezes a shallow copy of `spill_pool` as a `MappingProxyType`. Pass `{}` for `spill_pool` to compile without spill slots. Extra keyword options: `source_lines`, `apply_rewrites` (default `True`), `pool_overlay`, `split_live_ranges`, and `disabled_forms` (tuple of `Form.id`/`Form.op` names; unknown names raise `ConfigError`, the `Target` is not modified).
 - `compile_source(source, target, config, filename="<source>")` and `compile_file(path, target, config)` compile a restricted Python module against `target` and return a `CompileResult` whose static verifier (`V1` through `V11`) has passed.
 - `result.report()` returns a JSON-serializable dict keyed by `"functions"`, omitting `mir` instruction records and adding `"pool_contract": "private"` or `"parks"`/`"push_depth"` when applicable.
 - `load_target(path)` and `load_target_file(path)` execute a trusted Python target file via `runpy.run_path`, validate `TARGET`, and return `Target` or `(target, sim, stubs)` with `None` for omitted optional bindings.
@@ -647,12 +654,14 @@ Define hardware in a Python file exporting `TARGET = Target(...)` (and optional 
 | `nborrow` | Unsigned `a >= b`. | `sub` or `cmp`; freely paired with `br`. |
 | `borrow_msb0` | Unsigned `a < b` only when `max(a, b) < 2**(width - 1)`. | `sub` or `cmp` only (`TargetError` otherwise). Used only when V10 proves both MSBs are `0` (constants `< 2**(width-1)`, `zext`, `shr >= 1`, `&` masks, or `mov` chains); otherwise widens 8-bit `cmp` to 16 bits if supported or raises `UnsupportedError`. |
 | `nborrow_msb0` | Unsigned `a >= b` only when `max(a, b) < 2**(width - 1)`. | Same `sub`/`cmp` restriction, V10 proof, and `check-forms` MSB=0 sampling as `borrow_msb0`. |
+| `borrow_signed` | Signed (two's complement) `a < b`. | `sub` or `cmp` only. Without it, signed comparisons flip the top bit and reuse the unsigned path. |
+| `nborrow_signed` | Signed `a >= b`. | Same restriction as `borrow_signed`. |
 | `shift_out` | Last bit shifted out (`1 <= shift <= width`). | Used on `shl` / `shr`. |
 | `undef` | Flag may be overwritten with an unspecified value. | Declares flag clobbering so the compiler avoids relying on stale flags. |
 
 ## Tips and Limitations
 
-- **Source subset limits**: Supports `u8`, `u16`, `Ptr("space")`, single-byte `mem.space[addr]` reads/writes, constant integer shifts, six unsigned comparisons (condition-only), `if`/`elif`/`else`, `while`, `for ... in range(...)` (step 1), `break`/`continue`, `@fn`, `@extern`, and `asm(...)`. Runtime `*`, `/`, `%`, `**`, variable shifts, negative/signed types, floats, containers, recursion, interrupts, and multi-cell `MemLoc` ABI arguments or returns are rejected.
+- **Source subset limits**: Supports `u8`, `u16`, `i8`, `i16` (two's-complement wrapping), `Ptr("space")`, single-byte `mem.space[addr]` reads/writes, constant and runtime shifts (`k >= width` saturates), comparisons (condition-only, signed for `i8`/`i16`), `if`/`elif`/`else`, `while`, `for ... in range(...)` (step 1), `break`/`continue`, tuple returns and unpacking, `@fn` (including `inline=True`), `@extern`, and `asm(...)`. Runtime `*`, `/`, `%` need native forms or `Target.libcalls` (signed `/`, `%` need `("sdiv", w)`/`("smod", w)`). `**`, floats, containers, recursion, interrupts, and multi-cell `MemLoc` ABI arguments or returns are rejected.
 - **`run_differential` behavior**: `stubs` defaults to `None` (`{}`), while passing `sim=None` raises `AttributeError` when reading `sim.halt_cells` unless every function is unsupported or `unverified: asm`. Reference `TimeoutError` events are tracked per function: any function exceeding a 10% timeout ratio (`fn_timeouts * 10 > fn_attempts`) appends `(name, "reference timeout ratio", fn_timeouts, fn_attempts)` to `report.failures`, and `report.timeouts` counts total timeouts. With a dict `window`, listed spaces require width `>= 512` and reject out-of-window source accesses; unlisted spaces allow constant-address reads/writes (initialized to `0`) and are excluded from memory diffing.
 - **`run_reference` path handling**: `run_reference` loads a file only when given a `pathlib.Path` or a single-line `str` ending with `".py"`. Passing a string path such as `"rpkbin/mcucc/examples/program.py.txt"` causes it to parse the path string as Python source and fail with `SourceError`; wrap non-`.py` paths in `Path(...)` or pass source text directly. Missing or unreadable files raise `SourceError`. Standalone `run_reference` has no `spill_pool` bounds and does not check pool overlap.
 - **Compatibility**: Offline, standard-library core compiler targeting Linux RHEL 8.8 and Python >= 3.11 (`pyproject.toml`, `feature_version=(3, 11)`; Python 3.12+ syntax such as `def f[T](...)` is rejected by the frontend). All examples in this page were verified with `venv\Scripts\python.exe` on Windows.

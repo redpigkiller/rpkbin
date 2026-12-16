@@ -9,9 +9,20 @@ def _callee_name(instruction):
     return next(instruction.values[o.name] for o in instruction.form.operands if isinstance(o, T))
 
 
+def _ret_locs(abi):
+    ret = abi.get("ret")
+    if ret is None:
+        return ()
+    return ret if isinstance(ret, tuple) else (ret,)
+
+
 def _call_units(target, abi):
     result = set()
-    for loc in (*abi["args"], abi.get("ret")):
+    preserved = set().union(*(units(target, name) for name in abi.get("preserves", ())))
+    for loc in abi["args"]:
+        if loc is not None:
+            result.update(units(target, loc) - preserved)
+    for loc in _ret_locs(abi):
         if loc is not None:
             result.update(units(target, loc))
     for name in abi.get("clobbers", ()):
@@ -65,11 +76,11 @@ def _written_units(mir, target, interfaces, *, pool_private=False):
 
 def _reported_clobbers(mir, target, abi, interfaces, *, pool_private=False):
     written = _written_units(mir, target, interfaces, pool_private=pool_private)
-    for name in abi["preserves"]:
-        written.difference_update(units(target, name))
-    for location in (*abi["args"], abi["ret"]):
+    for location in (*abi["args"], *_ret_locs(abi)):
         if location is not None:
             written.update(units(target, location))
+    for name in abi["preserves"]:
+        written.difference_update(units(target, name))
     return tuple(reg.name for reg in target.regs if units(target, reg.name) & written)
 
 
@@ -105,5 +116,5 @@ def defs_uses(minstr, *, pool_private=False):
         definitions = _call_units(target, minstr._callee_abi)
         uses = set().union(*(units(target, loc) for loc in minstr._callee_abi["args"]))
     elif form.op == "ret":
-        uses = set().union(*(units(target, loc) for loc in (*minstr._abi.get("preserves", ()), minstr._abi.get("ret")) if loc is not None))
+        uses = set().union(*(units(target, loc) for loc in (*minstr._abi.get("preserves", ()), *_ret_locs(minstr._abi)) if loc is not None))
     return definitions, uses, set(form.flags_write or {}), set(form.flags_read or {})

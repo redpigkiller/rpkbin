@@ -19,11 +19,14 @@ python -m pip install -e .
 ### 語法
 
 ```text
-rpk-mcucc [-h] [-V] {compile,verify,lint-target,check-forms} ...
+rpk-mcucc [-h] [-V] {compile,verify,lint-target,check-forms,probe-flags,superopt,synth} ...
 rpk-mcucc lint-target target
 rpk-mcucc check-forms target [--seeds N]
-rpk-mcucc compile source --target TARGET --spill-pool SPACE:LO-HI [--park-depth N] [--park-policy {smallest,stack_first,slot_first}] [--no-comments] [-o OUTPUT | --output OUTPUT] [--report]
-rpk-mcucc verify source --target TARGET --spill-pool SPACE:LO-HI --window WINDOW [--park-depth N] [--park-policy {smallest,stack_first,slot_first}] [--inputs N] [--seed S]
+rpk-mcucc compile source --target TARGET --spill-pool SPACE:LO-HI [--park-depth N] [--park-policy {smallest,stack_first,slot_first}] [--pool-overlay] [--split-live-ranges] [--disable-form NAME] [--no-comments] [--source-lines] [-o OUTPUT | --output OUTPUT] [--report]
+rpk-mcucc verify source --target TARGET --spill-pool SPACE:LO-HI --window WINDOW [--park-depth N] [--park-policy {smallest,stack_first,slot_first}] [--pool-overlay] [--split-live-ranges] [--disable-form NAME] [--inputs N] [--seed S]
+rpk-mcucc probe-flags target [--form ID ...] [--seeds N]
+rpk-mcucc superopt target --width {8,16} --in-regs A,B --out-reg R --expr EXPR [--max-len N] [--seeds N]
+rpk-mcucc synth target [--max-len N] [--seeds N]
 python -m rpkbin.mcucc ...
 ```
 
@@ -49,7 +52,7 @@ python -m rpkbin.mcucc verify rpkbin/mcucc/examples/program.py.txt --target rpkb
 輸出：
 
 ```text
-python -m rpkbin.mcucc 0.3.0
+python -m rpkbin.mcucc 0.7.0
 c9 skipped: out_of_space=0 ret_not_fit=0
 verified: forms
 {"functions": {"add2": {"bytes": 2, "clobbers": ["a", "b"], "slots": [], "findings": [], "verified": true}}}
@@ -76,6 +79,10 @@ rpk-mcucc verify source.py --target target.py --spill-pool data:0x60-0x6f --wind
 | `--spill-pool SPACE:LO-HI` | （無） | 必填（`compile`、`verify`） | 指定單一資料空間內含首尾的編譯器專用範圍（十進位或 `0x` 十六進位），不接受超過一個資料空間。 |
 | `--park-depth N` | （無） | `0` | 允許同時佔用的最高 `push` 個數，計入堆疊暫存、`preserves`、呼叫保存與模組內被呼叫者深度（`0` 表示停用堆疊暫存）。 |
 | `--park-policy {smallest,stack_first,slot_first}` | （無） | `smallest` | `--park-depth > 0` 時的候選選擇策略：`smallest` 取位元組較少者（平手維持未暫存版），`stack_first` 在未暫存版用到槽時改採暫存版，`slot_first` 沿用未暫存版。 |
+| `--source-lines` | （無） | `False` | （僅 `compile`）在組語輸出加入來源行註解。 |
+| `--pool-overlay` | （無） | `False` | （`compile`、`verify`）讓生命週期不相交的溢出槽共用 pool 空間。 |
+| `--split-live-ranges` | （無） | `False` | （`compile`、`verify`）配置時啟用存活區間切割。 |
+| `--disable-form NAME` | （無） | 無 | （`compile`、`verify`）可重複。忽略 `Form.id` 或 `Form.op` 等於 `NAME` 的形式，不修改目標檔。名稱不存在時引發 `ConfigError`（結束碼 `2`）。 |
 | `--no-comments` | （無） | `False` | （僅 `compile`）關閉組語函式標頭的 `bytes`、`clobbers` 與 `slots` 註解。 |
 | `-o OUTPUT`、`--output OUTPUT` | （無） | `None`（stdout） | （僅 `compile`）以 UTF-8 與 LF（`\n`）換行寫入組語至 `OUTPUT`；傳入空字串會引發 `ConfigError`（結束碼 `2`）。 |
 | `--report` | （無） | `False` | （僅 `compile`）於 stderr 輸出 JSON 格式的 `CompileResult.report()`。 |
@@ -105,7 +112,7 @@ from rpkbin.mcucc.diff import run_differential
 from rpkbin.mcucc.lang import run_reference
 from rpkbin.mcucc.cli import main
 
-config = CompileConfig(spill_pool, comments, *, park_depth=0, park_policy="smallest")
+config = CompileConfig(spill_pool, comments, *, park_depth=0, park_policy="smallest", source_lines=False, apply_rewrites=True, pool_overlay=False, split_live_ranges=False, disabled_forms=())
 result = compile_source(source, target, config, filename="<source>")
 result = compile_file(path, target, config)
 report_dict = result.report()
@@ -121,7 +128,7 @@ exit_code = main(argv=None)
 
 ### 說明
 
-- `CompileConfig(spill_pool, comments, *, park_depth=0, park_policy="smallest")` 驗證編譯設定，並將 `spill_pool` 複製封裝為唯讀的 `MappingProxyType`。在 Python API 傳入 `{}` 可停用 spill 槽。
+- `CompileConfig(spill_pool, comments, *, park_depth=0, park_policy="smallest", source_lines=False, apply_rewrites=True, pool_overlay=False, split_live_ranges=False, disabled_forms=())` 驗證編譯設定，並將 `spill_pool` 複製封裝為唯讀的 `MappingProxyType`。在 Python API 傳入 `{}` 可停用 spill 槽。 另有具名選項：`source_lines`、`apply_rewrites`（預設 `True`）、`pool_overlay`、`split_live_ranges` 與 `disabled_forms`（`Form.id`／`Form.op` 名稱的 tuple；名稱不存在時引發 `ConfigError`，不修改 `Target`）。
 - `compile_source(source, target, config, filename="<source>")` 與 `compile_file(path, target, config)` 依 `target` 編譯受限 Python 模組、執行靜態驗證（`V1` 至 `V11`），並回傳 `CompileResult`。
 - `result.report()` 回傳以 `"functions"` 為頂層鍵的可 JSON 序列化字典，省略 `mir` 指令紀錄，並在適用時加入 `"pool_contract": "private"` 或 `"parks"`／`"push_depth"`。
 - `load_target(path)` 與 `load_target_file(path)` 透過 `runpy.run_path` 執行可信任的 Python 目標檔，驗證 `TARGET` 後回傳 `Target` 或 `(target, sim, stubs)`，未提供的選填項目為 `None`。
@@ -647,12 +654,14 @@ python -m rpkbin.mcucc verify inline.py --target small_target.py --spill-pool da
 | `nborrow` | 無號 `a >= b`。 | 用於 `sub` 或 `cmp`；可自由與 `br` 配對。 |
 | `borrow_msb0` | 僅當 `max(a, b) < 2**(width - 1)` 時為無號 `a < b`。 | 僅限 `sub` 或 `cmp`（其他運算引發 `TargetError`）。只在 V10 靜態證明兩運算元最高位元皆為 `0` 時使用（例如 `< 2**(width-1)` 常數、`zext`、`shr >= 1`、`&` 遮罩或 `mov` 鏈）；否則若支援 16 位元比較會自動以 `zext` 加寬，否則引發 `UnsupportedError`。 |
 | `nborrow_msb0` | 僅當 `max(a, b) < 2**(width - 1)` 時為無號 `a >= b`。 | 與 `borrow_msb0` 具相同 `sub`／`cmp` 限制、V10 證明要求與 `check-forms` 最高位元為 0 取樣規則。 |
+| `borrow_signed` | 有號（二補數）`a < b`。 | 僅限 `sub` 或 `cmp`。未宣告時，有號比較翻轉最高位元並沿用無號路徑。 |
+| `nborrow_signed` | 有號 `a >= b`。 | 限制同 `borrow_signed`。 |
 | `shift_out` | 最後移出的位元（`1 <= shift <= width`）。 | 用於 `shl`／`shr`。 |
 | `undef` | 旗標可能被改寫成未定義值。 | 明確標記副作用，避免編譯器誤用殘留旗標。 |
 
 ## 注意事項與限制
 
-- **來源語言邊界**：支援 `u8`、`u16`、`Ptr("space")`、單 byte `mem.space[addr]` 讀寫、常數位移、六種無號比較（僅限條件）、`if`／`elif`／`else`、`while`、步進為 1 的 `for ... in range(...)`、`break`／`continue`、`@fn`、`@extern` 與 `asm(...)`。不支援執行期 `*`、`/`、`%`、`**`、非常數位移、有號整數、浮點數、容器型別、遞迴、中斷，以及多 cell `MemLoc` ABI 參數或回傳值。
+- **來源語言邊界**：支援 `u8`、`u16`、`i8`、`i16`（二補數回繞）、`Ptr("space")`、單 byte `mem.space[addr]` 讀寫、常數與執行期位移（`k >= 位寬` 時飽和）、比較（僅限條件，`i8`／`i16` 為有號比較）、`if`／`elif`／`else`、`while`、步進為 1 的 `for ... in range(...)`、`break`／`continue`、元組回傳與解包、`@fn`（含 `inline=True`）、`@extern` 與 `asm(...)`。執行期 `*`、`/`、`%` 需目標提供原生形式或 `Target.libcalls`（有號 `/`、`%` 須宣告 `("sdiv", w)`／`("smod", w)`）。不支援 `**`、浮點數、容器型別、遞迴、中斷，以及多 cell `MemLoc` ABI 參數或回傳值。
 - **`run_differential` 行為細節**：`stubs` 預設為 `None`（視為 `{}`）；傳入 `sim=None` 會在讀取 `sim.halt_cells` 時引發 `AttributeError`（除非所有函式皆不支援或為 `unverified: asm`）。參考執行的 `TimeoutError` 按個別函式累計，若單一函式逾時比例超過 10%（`fn_timeouts * 10 > fn_attempts`）會在 `report.failures` 加入 `(name, "reference timeout ratio", fn_timeouts, fn_attempts)`，同時 `report.timeouts` 記錄總逾時次數。使用字典 `window` 時，列出的空間寬度須 `>= 512` 且禁止存取視窗外位址；未列出的空間允許常數位址讀寫（初始為 `0`），但不納入最終記憶體比對。
 - **`run_reference` 路徑處理**：只有傳入 `pathlib.Path` 或以 `".py"` 結尾的單行字串時，才會將 `module_path_or_source` 當成檔案讀取。直接傳入 `"rpkbin/mcucc/examples/program.py.txt"` 這類非 `.py` 路徑字串會被當成 Python 程式碼解析而引發 `SourceError`；請改用 `Path(...)` 包裝或先讀取文字內容。缺少或無法讀取檔案會引發 `SourceError`。獨立呼叫 `run_reference` 不具 `spill_pool` 資訊，不會攔截 pool 存取。
 - **相容性**：離線運作，核心編譯只用標準函式庫，目標環境為 Linux RHEL 8.8 與 Python >= 3.11（`pyproject.toml`、`feature_version=(3, 11)`；前端會拒絕如 `def f[T](...)` 等 Python 3.12 以上語法）。本頁所有範例均已在 Windows 環境以 `venv\Scripts\python.exe` 實測通過。

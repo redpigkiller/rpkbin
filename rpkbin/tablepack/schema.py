@@ -285,8 +285,6 @@ class Schema:
         body = "".join(f"    {c!r},\n" for c in self._columns)
         return f"Schema(\n{body})"
 
-    # -- serialisation ---------------------------------------------------
-
     def to_dict(self) -> dict[str, Any]:
         return {"columns": [c.to_dict() for c in self._columns]}
 

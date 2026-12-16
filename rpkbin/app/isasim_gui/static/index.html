@@ -829,7 +829,6 @@
     text-align: left;
     color: var(--muted);
   }
-  /* Sticky ASM Columns (Freeze Cols: PC or Code) */
   #asmTable.freeze-pc th.gutter-cell,
   #asmTable.freeze-pc th.line-num,
   #asmTable.freeze-pc th.pc-addr,
@@ -895,7 +894,6 @@
   #asmTable.freeze-code td.cells-hex {
     box-shadow: inset -1px 0 0 #333;
   }
-  /* ASM Syntax Highlighting */
   .syn-comment { color: #6a9955; font-style: italic; }
   .syn-label { color: #dcdcaa; font-weight: 600; }
   .syn-directive { color: #c586c0; }
@@ -952,7 +950,6 @@
     color: var(--bp-cond);
     cursor: pointer;
   }
-  /* Floating Condition Popover */
   .cond-popover {
     display: none;
     position: fixed;
@@ -984,7 +981,6 @@
     background: var(--accent);
     border-color: var(--accent);
   }
-  /* Zero-shift Inline Poke Editor */
   .editable {
     cursor: text;
   }
@@ -1580,7 +1576,6 @@
 <div id="errorBanner" role="alert"></div>
 <div class="debug-hint" id="capabilityNotice" role="status" hidden></div>
 
-<!-- Floating Conditional Breakpoint Popover -->
 <div class="cond-popover" id="condPopover" onclick="event.stopPropagation()">
   <span style="font-size:11px; color:var(--bp-cond); font-family:var(--mono);" id="condPopoverLabel">Line 1 if:</span>
   <input type="text" id="condPopoverInput" aria-label="Breakpoint condition" placeholder="e.g. reg == 3" data-tooltip="Optional condition, e.g. reg == 3, r[&quot;reg&quot;].field != 0, or cycle > 10" onkeydown="handleCondPopoverKey(event)">
@@ -1588,7 +1583,6 @@
   <button type="button" onclick="clearCondPopover()">Clear</button>
 </div>
 
-<!-- Floating Hover Tooltips -->
 <div id="regHoverTooltip"></div>
 <div id="uiHoverTooltip"></div>
 
@@ -1798,7 +1792,6 @@
   </div>
 </main>
 
-<!-- Memory Aliases Multi-Select Modal -->
 <div class="modal-backdrop" id="memAliasModal" hidden
      onclick="if (event.target === event.currentTarget) closeMemAliasModal()"
      role="dialog" aria-modal="true" aria-labelledby="memAliasModalTitle">
@@ -2087,7 +2080,6 @@ function zeroCounters() {
   render(state);
 }
 
-// Reorderable & Resizable Column State
 let regOrder = [];
 let regCols = [
   { key: 'hex', label: 'Hex', width: 85 },
@@ -2694,7 +2686,6 @@ function render(st) {
     );
   }
 
-  // Sync register order list
   const incomingNames = st.registers.map(r => r.name);
   regOrder = regOrder.filter(n => incomingNames.includes(n));
   incomingNames.forEach(n => { if (!regOrder.includes(n)) regOrder.push(n); });
@@ -3004,7 +2995,6 @@ if (asmScrollEl) {
   });
 }
 
-// Delegated Floating Hover Tooltips
 const asmBodyEl = document.getElementById('asmBody');
 const regTipEl = document.getElementById('regHoverTooltip');
 const uiTipEl = document.getElementById('uiHoverTooltip');
@@ -3137,7 +3127,6 @@ asmBodyEl.addEventListener('mouseout', e => {
   if (target) hideRegHoverTooltip();
 });
 
-// Click Trace Row to Locate & Flash ASM Source Line (Feature A)
 let traceFlashTimer = null;
 function locateTraceLine(file, line) {
   if (!line || !state || !state.files || !Object.hasOwn(state.files, file)) return;
@@ -3175,7 +3164,6 @@ function locateTraceLine(file, line) {
   }
 }
 
-// Conditional Breakpoint Floating Popover
 function openCondPopover(e, line, currentCond) {
   e.stopPropagation();
   hideUiHoverTooltip();
@@ -3193,7 +3181,7 @@ function openCondPopover(e, line, currentCond) {
   pop.style.left = Math.max(8, Math.min(window.innerWidth - popWidth - 12, rect.right + 6)) + 'px';
   pop.style.top = Math.min(window.innerHeight - 48, Math.max(8, rect.top - 4)) + 'px';
   inp.focus();
-  inp.select();
+  inp.setSelectionRange?.(inp.value.length, inp.value.length);
 }
 
 function closeCondPopover(restoreFocus = false) {
@@ -3300,7 +3288,6 @@ function toggleReg(name) {
   renderRegisters();
 }
 
-// Column & Row Rendering for Registers
 function onFlagClick(el, target, bits, currentVal) {
   if (bits === 1) {
     act('poke', { target, value: Number(currentVal) ? 0 : 1 });
@@ -3988,7 +3975,6 @@ function renderMemAliases() {
   }).join('');
 }
 
-// Column Rendering for Memory
 function renderMemory() {
   if (!state) return;
   const colGroup = document.getElementById('memColGroup');
@@ -4097,7 +4083,6 @@ function formatTraceChanges(changes) {
   return escapeHtml(changes).replace(/-&gt;/g, ' ➔ ');
 }
 
-// Column Drag-to-Reorder & Resize Handlers
 let dragColInfo = null;
 function onColDragStart(e, tableKind, idx) {
   dragRegName = null;
@@ -4158,7 +4143,6 @@ function startColResize(e, tableKind, colIdx) {
   window.addEventListener('mouseup', onUp);
 }
 
-// Register Row Drag-to-Reorder Handlers
 let dragRegName = null;
 function onRegRowDragStart(e, name) {
   dragColInfo = null;
@@ -4240,7 +4224,7 @@ function startInlinePoke(td, target, currentVal) {
 
   host.appendChild(input);
   input.focus();
-  input.select();
+  input.setSelectionRange?.(input.value.length, input.value.length);
 }
 
 function escapeHtml(t) {
@@ -4250,7 +4234,6 @@ function escapeAttr(t) {
   return escapeHtml(t).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-// Main Panel Splitters
 (function initResizers() {
   const resizerV = document.getElementById('resizerV');
   const resizerH = document.getElementById('resizerH');

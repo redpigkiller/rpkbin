@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from .expand import MInstr
 from .ir import _ir_defs_uses, _live, _successors
-from .target import units
+from .target import _width, units
 
 
 @dataclass(frozen=True)
@@ -71,17 +71,34 @@ class _ParkPlan:
                              for i, ins in enumerate((*b.instrs, b.term))}
         self.before = {point: _before(ins, self.base[point]) for point, ins in self.instructions.items()}
         self.forms = {}
+        exact_regs = set()
         for location in ctx.registers:
             pair = []
             for op in ("push", "pop"):
-                forms = [f for f in ctx.forms.get((op, ctx.target.cell_bits * len(units(ctx.target, location))), ())
+                forms = [f for f in ctx.forms.get((op, _width(ctx.target, location.name)), ())
                          if location.name in ctx.classes[f.operands[0].cls]]
                 if forms:
                     pair.append(min(forms, key=lambda f: (f.bytes, ctx.form_order[f.id])))
             if len(pair) == 2:
-                self.forms[location] = tuple(pair)
+                self.forms[location] = (*pair, location.name)
+                exact_regs.add(location)
+            else:
+                loc_units = units(ctx.target, location.name)
+                for alias in ctx.target.aliases:
+                    if not loc_units < units(ctx.target, alias.name):
+                        continue
+                    wide = []
+                    for op in ("push", "pop"):
+                        forms = [f for f in ctx.forms.get((op, _width(ctx.target, alias.name)), ())
+                                 if alias.name in ctx.classes[f.operands[0].cls]]
+                        if forms:
+                            wide.append(min(forms, key=lambda f: (f.bytes, ctx.form_order[f.id])))
+                    if len(wide) == 2:
+                        self.forms[location] = (*wide, alias.name)
+                        break
         self.candidates = {v: tuple(loc for loc in choices if loc in self.forms)
                            for v, choices in candidates.items()}
+        self._exact = {v: any(loc in exact_regs for loc in locs) for v, locs in self.candidates.items()}
         self.gaps = tuple(self._enumerate(function)) if self.forms else ()
 
     def _enumerate(self, function):
@@ -112,7 +129,8 @@ class _ParkPlan:
 
     def choose(self, point, pinned, mentions):
         selected = self.ctx.parked
-        for gap in sorted(self.gaps, key=lambda g: (mentions[g.value], g.value.id,
+        for gap in sorted(self.gaps, key=lambda g: (0 if self._exact.get(g.value, False) else 1,
+                                                    mentions[g.value], g.value.id,
                                                     -len(g.covered), g.kind != "R", g.start)):
             if gap.value in pinned or gap in selected or point not in gap.covered:
                 continue
@@ -162,13 +180,15 @@ class _ParkPlan:
             location = locations[gap.value]
             if location not in self.forms:
                 return None
-            form = self.forms[location][op == "pop"]
+            push_form, pop_form, target_name = self.forms[location]
+            form = pop_form if op == "pop" else push_form
             writes = set().union(*(units(self.ctx.target, name) for name in form.clobbers))
+            target_units = units(self.ctx.target, target_name)
             if op == "pop":
-                writes.update(units(self.ctx.target, location))
-            elif writes & units(self.ctx.target, location):
+                writes.update(target_units)
+            elif writes & target_units:
                 return None
             if any(writes & units(self.ctx.target, locations[v]) for v in live if v in locations):
                 return None
-            result.append(MInstr(form, {form.operands[0].name: location.name}, _park=(gap.value.id, gap.number)))
+            result.append(MInstr(form, {form.operands[0].name: target_name}, _park=(gap.value.id, gap.number)))
         return result

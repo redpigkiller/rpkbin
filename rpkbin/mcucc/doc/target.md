@@ -15,7 +15,7 @@
 
 ## 目標、空間與儲存單位
 
-`Target(name, cell_bits, spaces, regs, aliases, classes, flags, forms, abi, long_branch, comment, local_label, label_def)` 的欄位皆必填。
+`Target(name, cell_bits, spaces, regs, aliases, classes, flags, forms, abi, long_branch, comment, local_label, label_def)` 的這些欄位皆必填。另有選填欄位：`imm_format`（立即值輸出格式，預設 `"auto"`）、`libcalls`（乘除與有號除法的子常式宣告，鍵為 `(op, 寬度)`）、`expand_msb0`、`rewrites`（`RewriteRule` tuple）與 `auto_abi`。`Form` 另有選填 `steps` 與 `cond`，`SimBinding` 另有選填 `stack_bounds` 與 `data_bounds`。
 
 | 欄位 | 填法 |
 | --- | --- |
@@ -62,7 +62,11 @@
 | `mov`、`const` | `dst`、`a` | 複製 `a` 到 `dst`。`mov` 從暫存器取值，`const` 的 `a` 是立即值。 |
 | `add`、`sub`、`and`、`or`、`xor` | `dst`、`a`、`b` | 加、減與位元運算，`sub` 計算 `a - b`。 |
 | `not`、`neg` | `dst`、`a` | 位元反相、取負值。 |
-| `shl`、`shr` | `dst`、`a`、`b` | 邏輯左移、右移，`b` 是立即值。用 `values` 列出實際支援的移位量，例如 `(1,)`。 |
+| `shl`、`shr`、`ashr` | `dst`、`a`、`b` | 邏輯左移、無號右移、算術右移。`b` 可為常數 `I`（用 `values` 列合法移位量）或暫存器 `R`（執行期可變位移；目標未宣告時由編譯器於 IR 自動展開）。 |
+| `sext` | `dst`、`a` | 選填之 8→16 位元符號擴展（`width=16`）。缺少時自動以軟體展開。 |
+| `bset`、`bclr` | `dst`、`a`、`b` | 單一 bit 設 1／清 0（`b` 為 bit 索引立即值 `I`，分別對應 `x \| (1 << k)` 與 `x & ~(1 << k)`）。 |
+| `bswap` | `dst`、`a` | 16 位元高低位元組交換（`width=16`）。 |
+| `br_dec` | `dst`、`a` | 就地將 `a` 減 1 寫回 `dst` 並依結果分支（`cond="nz"` 或 `"z"`），含一個 `T` 目標運算元。 |
 | `cmp` | `a`、`b` | 以 `a - b` 為比較依據，結果用旗標表示，沒有 `dst`。 |
 | `ld`、`ld_ind` | `dst`、`a` | 讀取 `a` 指定的資料 cell。分別用 `M`（直接位址）與 `P`（位址暫存器）表示 `a`。 |
 | `st`、`st_ind` | `a`、`b` | 把 `b` 寫入 `a` 指定的資料 cell。`a` 分別使用 `M` 與 `P`。 |
@@ -111,6 +115,7 @@
 | `carry` | `add` 的無號和超出 form 位寬。 |
 | `borrow`、`nborrow` | 分別為無號 `a < b` 與 `a >= b`，用於 `sub`、`cmp`。 |
 | `borrow_msb0`、`nborrow_msb0` | 同上一列，只承諾兩個運算元的最高位元同為 0 時成立。其他輸入下可為任意值。只用於 `sub`、`cmp`。 |
+| `borrow_signed`、`nborrow_signed` | 分別為有號 `a < b` 與 `a >= b`（二補數），只用於 `sub`、`cmp`。未宣告時有號比較自動翻轉最高位元借用無號比較路徑。 |
 | `shift_out` | `shl`、`shr` 移出的最後一個位元。使用此語意時，移位量需在 1 到 form 寬度之間。 |
 | `undef` | 旗標可能被破壞，編譯器不能使用它的值。 |
 

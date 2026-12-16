@@ -16,6 +16,14 @@ from .target import MemLoc, _width, units
 class _Type:
     width: int
     space: str | None = None
+    signed: bool = False
+
+
+@dataclass(frozen=True)
+class _TupleType:
+    items: tuple
+    width: int = -2
+    space: str | None = None
 
 
 @dataclass
@@ -30,6 +38,11 @@ class _Function:
     conversion_constants: dict = field(default_factory=dict)
     calls: set = field(default_factory=set)
     abi: dict = field(default_factory=dict)
+    ir_lowerable: bool = True
+    inline_ops: bool = False
+    auto_abi: bool = False
+    abi_pinned: frozenset = frozenset()
+    inline: bool = False
 
 
 @dataclass
@@ -47,12 +60,18 @@ _BINARY = MappingProxyType({ast.Add: operator.add, ast.Sub: operator.sub, ast.Mu
            ast.BitAnd: operator.and_, ast.BitOr: operator.or_, ast.BitXor: operator.xor,
            ast.LShift: operator.lshift, ast.RShift: operator.rshift})
 _VALUE_OPS = (ast.Add, ast.Sub, ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift)
-_IMPORTS = ("u8", "u16", "Ptr", "mem", "fn", "extern", "asm")
+_EXT_OPS = MappingProxyType({ast.Mult: "mul", ast.FloorDiv: "div", ast.Mod: "mod"})
+_IMPORTS = ("u8", "u16", "i8", "i16", "Ptr", "mem", "fn", "extern", "asm")
 
 
 class _Parser:
-    def __init__(self, source, target, filename, addr_bits):
+    def __init__(self, source, target, filename, addr_bits, op_target=None):
         self.target, self.filename = target, filename
+        self.op_target = target if target is not None else op_target
+        self._ext_supported = set()
+        if self.op_target is not None:
+            self._ext_supported.update((f.op, f.width) for f in self.op_target.forms if f.op in ("mul", "div", "mod"))
+            self._ext_supported.update(self.op_target.libcalls or ())
         self.spaces = ({s.name: s.addr_bits for s in target.spaces if s.kind == "data"}
                        if target is not None else dict(addr_bits))
         try:
@@ -91,12 +110,17 @@ class _Parser:
             return self._is_const_expression(node.operand)
         return False
 
-    def _type(self, node):
+    def _type(self, node, *, allow_tuple=False):
         if isinstance(node, ast.Name):
-            if node.id in ("u8", "u16"):
-                return _Type(8 if node.id == "u8" else 16)
+            if node.id in ("u8", "u16", "i8", "i16"):
+                return _Type(8 if node.id.endswith("8") else 16, signed=node.id.startswith("i"))
             if node.id in self.module.aliases:
                 return self.module.aliases[node.id]
+        if allow_tuple and isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "tuple":
+            elts = node.slice.elts if isinstance(node.slice, ast.Tuple) else ()
+            if len(elts) < 2:
+                self._error(node, "tuple return requires at least two element types")
+            return _TupleType(tuple(self._type(elt) for elt in elts))
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Ptr" and len(node.args) == 1 and not node.keywords:
             value = node.args[0]
             if not isinstance(value, ast.Constant) or not isinstance(value.value, str) or value.value not in self.spaces:
@@ -105,7 +129,7 @@ class _Parser:
             if width not in (8, 16):
                 self._error(node, f"Ptr width {width}: expected 8 or 16")
             return _Type(width, value.value)
-        self._error(node, "expected u8, u16 or a Ptr alias")
+        self._error(node, "expected u8, u16, i8, i16 or a Ptr alias")
 
     def _metadata(self, node):
         try:
@@ -139,7 +163,7 @@ class _Parser:
                 if arguments.posonlyargs or arguments.vararg or arguments.kwarg or arguments.kwonlyargs or arguments.defaults or arguments.kw_defaults or len(arguments.args) > 8:
                     self._error(node, "at most eight positional typed parameters without defaults")
                 params = tuple((a.arg, self._type(a.annotation)) for a in arguments.args)
-                ret = self._type(node.returns) if node.returns is not None else None
+                ret = self._type(node.returns, allow_tuple=True) if node.returns is not None else None
                 options, external = {}, False
                 if len(node.decorator_list) > 1:
                     self._error(node, "only one fn or extern decorator")
@@ -147,13 +171,25 @@ class _Parser:
                     if not isinstance(decorator, ast.Call) or not isinstance(decorator.func, ast.Name) or decorator.func.id not in ("fn", "extern") or decorator.args:
                         self._error(decorator, "expected fn or extern keyword declaration")
                     external = decorator.func.id == "extern"
-                    allowed = ("args", "ret", "clobbers") if external else ("args", "ret", "preserves")
+                    allowed = (
+                        ("args", "ret", "clobbers", "preserves")
+                        if external
+                        else ("args", "ret", "preserves", "inline_ops", "auto_abi", "inline")
+                    )
                     for keyword in decorator.keywords:
                         if keyword.arg not in allowed or keyword.arg in options:
                             self._error(decorator, f"unknown or duplicate declaration field {keyword.arg!r}")
                         options[keyword.arg] = self._metadata(keyword.value)
-                    if external and set(options) != set(allowed):
+                    if external and not {"args", "ret", "clobbers"} <= set(options):
                         self._error(decorator, "extern requires args, ret and clobbers")
+                    if "inline_ops" in options and type(options["inline_ops"]) is not bool:
+                        self._error(decorator, "inline_ops requires bool")
+                    if "auto_abi" in options and type(options["auto_abi"]) is not bool:
+                        self._error(decorator, "auto_abi requires bool")
+                    if "inline" in options and type(options["inline"]) is not bool:
+                        self._error(decorator, "inline requires bool")
+                    if options.get("inline") and any(k in options for k in ("args", "ret", "preserves", "auto_abi")):
+                        self._error(decorator, "inline function cannot specify ABI options")
                 fn = _Function(node, params, ret, options, external)
                 fn.variables.update(params)
                 self.module.functions[node.name] = fn
@@ -172,8 +208,15 @@ class _Parser:
         if fn.ret is None:
             if options.get("ret") is not None:
                 self._error(fn.node, "void function cannot declare return location")
-        elif "ret" in options and options["ret"] is None:
+        if "ret" in options and fn.ret is not None and options["ret"] is None:
             self._error(fn.node, "non-void function requires return location")
+        fn.inline = False if fn.external else bool(options.get("inline", False))
+        fn.inline_ops = bool(options.get("inline_ops", False))
+        if fn.inline:
+            fn.abi = {"args": tuple(None for _ in fn.params), "ret": None, "preserves": (), "clobbers": ()}
+            fn.auto_abi = False
+            fn.abi_pinned = frozenset()
+            return
         if target is None:
             return
         registers = {r.name for r in (*target.regs, *target.aliases)}
@@ -209,37 +252,72 @@ class _Parser:
             occupied.update(units(target, chosen))
             args.append(chosen)
         ret = None
-        if fn.ret is not None:
+        if isinstance(fn.ret, _TupleType):
+            value = options.get("ret")
+            if not isinstance(value, tuple) or len(value) != len(fn.ret.items):
+                self._error(fn.node, "tuple return requires matching ret location tuple")
+            ret = tuple(location(item_loc, item_ty) for item_loc, item_ty in zip(value, fn.ret.items))
+            ret_units = set()
+            for item_loc in ret:
+                u = units(target, item_loc)
+                if u & ret_units:
+                    self._error(fn.node, "tuple return locations overlap")
+                ret_units.update(u)
+        elif fn.ret is not None:
             value = options.get("ret", target.abi.ret_locs.get(fn.ret.width))
             ret = location(value, fn.ret) if value is not None else None
-        kept = options.get("preserves", target.abi.callee_saved) if not fn.external else ()
+            ret_units = units(target, ret) if ret is not None else set()
+        else:
+            ret_units = set()
+        if fn.external:
+            kept = options.get("preserves", ())
+        elif "preserves" in options:
+            kept = options["preserves"]
+        else:
+            kept = tuple(r for r in target.abi.callee_saved if not (units(target, r) & ret_units))
         clobbers = options.get("clobbers", ())
         for reg in (*kept, *clobbers):
             if reg not in registers:
                 self._error(fn.node, f"unknown ABI register {reg!r}")
-        if ret is not None and any(units(target, p) & units(target, ret) for p in kept):
+        if ret_units and any(units(target, p) & ret_units for p in kept):
             self._error(fn.node, "preserves overlaps return location")
+        if fn.external and any(units(target, p) & units(target, c) for p in kept for c in clobbers):
+            self._error(fn.node, "extern preserves overlaps clobbers")
         fn.abi = {"args": tuple(args), "ret": ret, "preserves": kept, "clobbers": clobbers}
+        fn.inline_ops = bool(options.get("inline_ops", False))
+        fn.auto_abi = False if fn.external else bool(
+            options["auto_abi"] if "auto_abi" in options else (target.auto_abi if target is not None else False)
+        )
+        fn.abi_pinned = frozenset(k for k in ("args", "ret", "preserves") if k in options)
 
     def _range(self, node, ty):
         value = self._const(node)
-        if not 0 <= value < 1 << ty.width:
+        if ty.signed:
+            half = 1 << (ty.width - 1)
+            if not -half <= value < half:
+                self._error(node, f"constant {value} outside signed width {ty.width}")
+        elif not 0 <= value < 1 << ty.width:
             self._error(node, f"constant {value} outside unsigned width {ty.width}")
 
     def _fit(self, node, ty):
-        if isinstance(node, ast.BinOp) and isinstance(node.op, _VALUE_OPS):
+        if isinstance(node, ast.BinOp) and (isinstance(node.op, _VALUE_OPS) or type(node.op) in _EXT_OPS):
             if isinstance(node.op, (ast.LShift, ast.RShift)):
                 self._fit(node.left, ty)
-                amount = self._const(node.right)
-                if not 0 <= amount < ty.width:
-                    self._error(node, f"shift {amount} outside width {ty.width}")
+                rt = self.function.expressions.get(node.right)
+                if rt is None:
+                    amount = self._const(node.right)
+                    if not 0 <= amount < ty.width:
+                        self._error(node, f"shift {amount} outside width {ty.width}")
             else:
                 self._pair(node.left, node.right, self.function.expressions.get(node.left),
                            self.function.expressions.get(node.right), ty)
         elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.Invert, ast.USub)):
-            if isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
-                self._error(node, "negative constant is not a value expression")
-            self._fit(node.operand, ty)
+            if isinstance(node.op, ast.USub) and self._is_const_expression(node.operand):
+                if not ty.signed:
+                    self._error(node, "negative constant is not a value expression")
+                self._range(node, ty)
+            else:
+                self._fit(node.operand, ty)
         elif isinstance(node, ast.IfExp):
             self._fit(node.body, ty)
             self._fit(node.orelse, ty)
@@ -271,27 +349,46 @@ class _Parser:
         elif isinstance(node, ast.Constant) and type(node.value) is int:
             if node.value < 0:
                 self._error(node, "negative integer literal")
-        elif isinstance(node, ast.BinOp) and isinstance(node.op, _VALUE_OPS):
+        elif isinstance(node, ast.BinOp) and (isinstance(node.op, _VALUE_OPS) or type(node.op) in _EXT_OPS):
             lt = self._expr(node.left, assigned)
             rt = self._expr(node.right, assigned)
             if isinstance(node.op, (ast.LShift, ast.RShift)):
                 ty = lt or expected
                 if ty is None:
+                    if rt is not None:
+                        self._error(node.left, "shift requires typed left operand or integer constant expression")
                     self._const(node)
-                else:
-                    if not isinstance(node.right, (ast.Constant, ast.Name)):
-                        self._error(node.right, "shift amount must be an integer constant")
+                elif rt is None:
+                    if not self._is_const_expression(node.right):
+                        self._error(node.right, "shift amount must be an integer constant or unsigned value")
                     amount = self._const(node.right)
                     if not 0 <= amount < ty.width:
                         self._error(node, f"shift {amount} outside width {ty.width}")
                     if lt is None:
                         self._fit(node.left, ty)
+                else:
+                    if rt.space is not None or rt.signed or rt.width not in (8, 16):
+                        self._error(node.right, "shift amount must be unsigned u8 or u16")
+                    if lt is None:
+                        self._fit(node.left, ty)
             else:
                 ty = self._pair(node.left, node.right, lt, rt, expected)
+                if type(node.op) in _EXT_OPS:
+                    op_name = _EXT_OPS[type(node.op)]
+                    if ty is None:
+                        self._const(node)
+                    else:
+                        if ty.signed and op_name in ("div", "mod"):
+                            op_name = "s" + op_name
+                        if (op_name, ty.width) not in self._ext_supported:
+                            if op_name in ("sdiv", "smod"):
+                                raise UnsupportedError(f"{self.filename}:{node.lineno}: ({op_name}, {ty.width}) has no libcall")
+                            self._error(node, f"unsupported expression or operation {op_name!r} at width {ty.width}")
         elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.Invert)):
-            if isinstance(node.operand, ast.Constant) and isinstance(node.op, ast.USub):
-                self._error(node, "negative constant is not a value expression")
-            ty = self._expr(node.operand, assigned, expected)
+            if isinstance(node.op, ast.USub) and self._is_const_expression(node.operand):
+                ty = None
+            else:
+                ty = self._expr(node.operand, assigned, expected)
         elif isinstance(node, ast.Compare):
             if not condition or len(node.ops) != 1 or not isinstance(node.ops[0], (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
                 self._error(node, "one unsigned comparison in condition only")
@@ -316,20 +413,25 @@ class _Parser:
             name = node.func.id
             if node.keywords or any(isinstance(a, ast.Starred) for a in node.args):
                 self._error(node, "no keyword arguments or unpacking in value calls")
-            if name in ("u8", "u16") or name in self.module.aliases:
+            if name in ("u8", "u16", "i8", "i16") or name in self.module.aliases:
                 if len(node.args) != 1:
                     self._error(node, "conversion requires one value")
                 ty = self._type(node.func)
                 argument = node.args[0]
                 if self._is_const_expression(argument):
                     value = self._const(argument)
-                    if ty.space is None and not 0 <= value < 1 << ty.width:
-                        self._error(argument, f"constant {value} outside unsigned width {ty.width}")
+                    if ty.space is None:
+                        if ty.signed:
+                            half = 1 << (ty.width - 1)
+                            if not -half <= value < half:
+                                self._error(argument, f"constant {value} outside signed width {ty.width}")
+                        elif not 0 <= value < 1 << ty.width:
+                            self._error(argument, f"constant {value} outside unsigned width {ty.width}")
                     self.function.conversion_constants[node] = value
                 else:
                     source = self._expr(argument, assigned)
                     if source is None or source.width < 1:
-                        self._error(node, "conversion requires unsigned value or integer constant expression")
+                        self._error(node, "conversion requires typed value or integer constant expression")
             elif name in self.module.functions:
                 callee = self.module.functions[name]
                 if len(node.args) != len(callee.params):
@@ -367,6 +469,26 @@ class _Parser:
         return value.attr
 
     def _store(self, target, value, assigned, annotation, readonly):
+        if isinstance(target, ast.Tuple):
+            if annotation is not None:
+                self._error(target, "tuple unpacking cannot carry annotation")
+            if not isinstance(value, ast.Call):
+                self._error(value, "tuple unpacking requires a function call")
+            actual = self._expr(value, assigned)
+            if not isinstance(actual, _TupleType) or len(target.elts) != len(actual.items):
+                self._error(target, "tuple unpacking count/type mismatch")
+            seen = set()
+            for elt, item_ty in zip(target.elts, actual.items):
+                if not isinstance(elt, ast.Name) or elt.id in readonly or elt.id in seen:
+                    self._error(elt, "expected distinct writable local variable")
+                self._local_name(elt, elt.id)
+                seen.add(elt.id)
+                old = self.function.variables.get(elt.id)
+                if old is not None and old != item_ty:
+                    self._error(elt, f"variable {elt.id!r} cannot change type")
+                self.function.variables[elt.id] = item_ty
+                assigned.add(elt.id)
+            return
         if isinstance(target, ast.Subscript):
             if annotation is not None:
                 self._error(target, "memory cells cannot be annotated")
@@ -489,6 +611,12 @@ class _Parser:
                 if self.function.ret is None:
                     if node.value is not None:
                         self._error(node, "void function cannot return a value")
+                elif isinstance(self.function.ret, _TupleType):
+                    if not isinstance(node.value, ast.Tuple) or len(node.value.elts) != len(self.function.ret.items):
+                        self._error(node, "tuple return count mismatch")
+                    for elt, item_ty in zip(node.value.elts, self.function.ret.items):
+                        if self._expr(elt, assigned, item_ty) != item_ty:
+                            self._error(elt, "tuple return element type mismatch")
                 elif node.value is None or self._expr(node.value, assigned, self.function.ret) != self.function.ret:
                     self._error(node, "return type mismatch")
                 terminated = True
@@ -519,7 +647,29 @@ class _Parser:
             for argument in fn.node.args.args:
                 self._local_name(argument, argument.arg)
             self._abi(fn)
-            _, complete = self._statements(fn.node.body, {name for name, _ in fn.params})
+            body = fn.node.body
+            stub_only = all(
+                isinstance(stmt, ast.Pass) or (
+                    isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
+                    and (stmt.value.value is Ellipsis or isinstance(stmt.value.value, str))
+                )
+                for stmt in body
+            )
+            if fn.external:
+                if stub_only:
+                    fn.ir_lowerable = False
+                else:
+                    try:
+                        _, complete = self._statements(body, {name for name, _ in fn.params})
+                        if fn.ret is not None and not complete:
+                            self._error(fn.node, "return value is not defined on every path")
+                    except SourceError:
+                        fn.expressions.clear()
+                        fn.calls.clear()
+                        fn.conversion_constants.clear()
+                        fn.ir_lowerable = False
+                continue
+            _, complete = self._statements(body, {name for name, _ in fn.params})
             if fn.ret is not None and not complete:
                 self._error(fn.node, "return value is not defined on every path")
         def visit(name, active, done):
@@ -539,5 +689,5 @@ def _parse(source, target, filename):
     return _Parser(source, target, filename, None)._run()
 
 
-def _parse_reference(source, addr_bits, filename):
-    return _Parser(source, None, filename, addr_bits)._run()
+def _parse_reference(source, addr_bits, filename, op_target=None):
+    return _Parser(source, None, filename, addr_bits, op_target=op_target)._run()

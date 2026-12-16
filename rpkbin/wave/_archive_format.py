@@ -18,8 +18,7 @@ READER_TEXT_BYTES = 8 * 1024 * 1024
 def _text_prefix(raw):
     # SQLite substr() returns NULL for an empty BLOB or a slice at its end.
     raw = b"" if raw is None else raw
-    # A byte page may end inside a Unicode code point. Keep the remainder for
-    # the next request; offsets for logs are bytes, never JavaScript indices.
+    # Ref: ADR-0004 — incremental UTF-8 byte-offset paging (never JS indices)
     decoder = codecs.getincrementaldecoder("utf-8")("surrogatepass")
     text = decoder.decode(raw, final=False)
     return text, len(raw) - len(decoder.getstate()[0])

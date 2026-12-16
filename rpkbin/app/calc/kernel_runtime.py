@@ -86,8 +86,7 @@ class CalcKernelRuntime:
         print(self.session.format_workspace_table(rows, empty_text="(No matching variables)"))
 
     def clear_workspace(self) -> None:
-        # IPython owns its history, output cache and framework symbols. Let it
-        # reset those instead of clearing its dictionary behind its back.
+        # Ref: ADR-0008 — reset via IPython shell.reset() to preserve framework state
         self.shell.reset(new_session=False)
         self.journal.clear()
         self.session.array_slices.clear()

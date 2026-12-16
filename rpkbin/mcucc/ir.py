@@ -45,13 +45,17 @@ class Function:
     _vregs: list = field(default_factory=list)
     _filename: str = "<source>"
     _external: bool = False
+    _inline_ops: bool = False
+    _auto_abi: bool = False
+    _abi_pinned: frozenset = frozenset()
+    _inline: bool = False
 
 
 def _successors(block):
     term = block.term
     if term.op == "jmp":
         return (term.meta["target"],)
-    if term.op == "br":
+    if term.op in ("br", "br_dec"):
         return tuple(dict.fromkeys((term.meta["true"], term.meta["false"])))
     return ()
 
@@ -116,9 +120,17 @@ def ir_eval(function, args, memory, functions):
                     state[instruction.meta["space"]][operands[0]] = operands[1]
                     continue
                 elif op == "call":
-                    result = execute(functions[instruction.meta["callee"]], operands)
+                    outs = instruction.meta.get("outs", ())
+                    res = execute(functions[instruction.meta["callee"]], operands)
+                    if outs:
+                        for dst_vreg, elem in zip(outs, res):
+                            regs[dst_vreg] = elem & ((1 << dst_vreg.width) - 1)
+                        continue
+                    result = res
                 elif op in ("trunc", "zext"):
                     result = operands[0]
+                elif op == "sext":
+                    result = evaluate("sext", width, operands[0])
                 elif op == "hi":
                     result = operands[0] >> 8
                 elif op == "pack":
@@ -134,12 +146,22 @@ def ir_eval(function, args, memory, functions):
                 raise TimeoutError(f"IR {current.name}: step budget exhausted")
             term = block.term
             if term.op == "ret":
-                return value(term.args[0]) if term.args else None
+                if not term.args:
+                    return None
+                if isinstance(current.ret_width, tuple):
+                    return tuple(value(a) for a in term.args)
+                return value(term.args[0])
             if term.op == "jmp":
                 block = blocks[term.meta["target"]]
             elif term.op == "br":
                 a, b = (value(v) for v in term.args)
                 edge = "true" if condition_holds(term.meta["cond"], a, b, term.args[0].width) else "false"
+                block = blocks[term.meta[edge]]
+            elif term.op == "br_dec":
+                val = evaluate("sub", term.dst.width, value(term.args[0]), 1)
+                regs[term.dst] = val
+                cond_ok = (val != 0) if term.meta["cond"] == "nz" else (val == 0)
+                edge = "true" if cond_ok else "false"
                 block = blocks[term.meta[edge]]
             else:
                 raise InternalError(f"IR {current.name}: unknown terminator {term.op!r}")

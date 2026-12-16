@@ -44,7 +44,6 @@ def test_accepted_language(source, target):
     "def f(a) -> u8:\n    return a\n", "def f(a: u8 = 1) -> u8:\n    return a\n",
     "def f(a: u8) -> u8:\n    b = 1\n    return a\n",
     "def f(a: u8) -> u8:\n    b = a * 2\n    return b\n",
-    "def f(a: u8) -> u8:\n    return a << a\n",
     "def f(a: u8) -> u8:\n    return a + 256\n",
     "def f(a: u8) -> u8:\n    return a + -1\n",
     "def f(a: u8) -> u8:\n    return b\n",

@@ -357,7 +357,6 @@ class BitGrid(QWidget):
             self._buttons.clear()
             self._order = indices
 
-            # Group into 4-bit nibbles in display order
             chunks = []
             current_chunk = []
             prev_nibble = None
@@ -513,7 +512,6 @@ class SimpleCalcWidget(QWidget):
         self.main_splitter.setHandleWidth(scaled_px(6, config))
         root.addWidget(self.main_splitter, 1)
 
-        # ── Left Column: Main Calculator ──
         self.left_pane = QWidget(self.main_splitter)
         self.left_pane.setObjectName("SimpleLeftPane")
         self.left_pane.setMinimumWidth(scaled_px(320, config))
@@ -580,7 +578,6 @@ class SimpleCalcWidget(QWidget):
         self._collapse_stretch_idx = main.count()
         main.addStretch(0)
 
-        # ── Right Column: Sidebar (Variables | History) ──
         self.sidebar = QFrame(self.main_splitter)
         self.sidebar.setObjectName("SimpleSidebar")
         self.sidebar.setMinimumWidth(scaled_px(210, config))
@@ -641,8 +638,6 @@ class SimpleCalcWidget(QWidget):
             if hasattr(self, "lower_pane"):
                 self.sync_layout_cache()
                 self._sync_lower_pane_bounds()
-
-    # ── UI Builders ────────────────────────────────────────────────────
 
     def _build_hero_screen(self, parent_container):
         self.hero_frame = QFrame(self.top_display_frame)
@@ -1173,7 +1168,6 @@ class SimpleCalcWidget(QWidget):
         vbox.setSpacing(3)
         self._keypad_vbox = vbox
 
-        # Row 0: Shift mode label ("Bit shift" / "位元移位") + non-collapsible 4-option selector
         shift_row = QHBoxLayout()
         shift_row.setSpacing(3)
         self._keypad_shift_row = shift_row
@@ -1203,7 +1197,6 @@ class SimpleCalcWidget(QWidget):
             shift_row.addWidget(btn, 1)
         vbox.addLayout(shift_row)
 
-        # Row 1: 6 Bitwise buttons directly above A << >> CE ⌫
         bit_row = QGridLayout()
         bit_row.setSpacing(3)
         self._keypad_bit_row = bit_row
@@ -1231,7 +1224,6 @@ class SimpleCalcWidget(QWidget):
             bit_row.addWidget(btn, 0, col)
         vbox.addLayout(bit_row)
 
-        # Main 5x6 Grid (aligned with Windows 11 Programmer Calculator)
         grid = QGridLayout()
         grid.setSpacing(3)
         self._keypad_grid = grid
@@ -1339,7 +1331,6 @@ class SimpleCalcWidget(QWidget):
         side_layout.setContentsMargins(0, 0, 0, 0)
         side_layout.setSpacing(0)
 
-        # Sidebar Header: [Variables | History] segmented control + [+ Add]
         header = QFrame(self.sidebar)
         header.setObjectName("SidebarHeader")
         h_row = QHBoxLayout(header)
@@ -1384,7 +1375,6 @@ class SimpleCalcWidget(QWidget):
         h_row.addWidget(self.toggle_add_var_btn)
         side_layout.addWidget(header)
 
-        # Inline Add Variable Box (hidden by default)
         self.add_var_box = QFrame(self.sidebar)
         self.add_var_box.setObjectName("SidebarFilterBar")
         self.add_var_box.hide()
@@ -1423,12 +1413,10 @@ class SimpleCalcWidget(QWidget):
         add_box_layout.addWidget(self.add_var_error)
         side_layout.addWidget(self.add_var_box)
 
-        # Stacked content: Page 0 = Variables, Page 1 = History
         self.side_stack = QStackedWidget(self.sidebar)
         self.side_stack.setMinimumHeight(0)
         side_layout.addWidget(self.side_stack, 1)
 
-        # Page 0: Variables Table + STO/RCL bar
         vars_page = QWidget(self.side_stack)
         v_layout = QVBoxLayout(vars_page)
         v_layout.setContentsMargins(0, 0, 0, 0)
@@ -1513,7 +1501,6 @@ class SimpleCalcWidget(QWidget):
         v_layout.addWidget(self.var_table, 1)
         self.side_stack.addWidget(vars_page)
 
-        # Page 1: History
         hist_page = QWidget(self.side_stack)
         h_layout = QVBoxLayout(hist_page)
         h_layout.setContentsMargins(0, 0, 0, 0)
@@ -1549,8 +1536,6 @@ class SimpleCalcWidget(QWidget):
         self.hist_scroll.setWidget(self.hist_cards_host)
         h_layout.addWidget(self.hist_scroll, 1)
         self.side_stack.addWidget(hist_page)
-
-    # ── Theme & Icon Refresh ──────────────────────────────────────────
 
     def apply_config(self, config):
         self.engine.config = config
@@ -1862,8 +1847,6 @@ class SimpleCalcWidget(QWidget):
 
     def set_sidebar_visible(self, visible: bool):
         self.sidebar.setVisible(visible)
-
-    # ── Keyboard Routing & Calculator Actions ─────────────────────────
 
     def _is_other_editable_input(self, widget: QWidget | None) -> bool:
         if widget is None or widget is self.input:
@@ -2857,8 +2840,6 @@ class SimpleCalcWidget(QWidget):
             self._clear_expression()
             self.refresh(reset_input=True)
 
-    # ── FXP Format & Comparison Management ────────────────────────────
-
     def _active_fxp_target(self) -> tuple[FxpSpec | None, str]:
         if (
             self.base == "FXP"
@@ -3270,8 +3251,6 @@ class SimpleCalcWidget(QWidget):
             )
         )
 
-    # ── Sidebar Variable & History Actions ────────────────────────────
-
     def _set_error(self, key: str | None, **kwargs):
         if key is None:
             self._error_key = None
@@ -3640,7 +3619,6 @@ class SimpleCalcWidget(QWidget):
         engine = self.engine
         cfg = engine.config
 
-        # Hero metadata badge
         self.quant_rule_badge.setText(f"{cfg.default_quant} · {cfg.default_overflow}")
 
         expr_text = " ".join(label for _, label in self._tokens)
@@ -3675,7 +3653,6 @@ class SimpleCalcWidget(QWidget):
             self.input.setModified(False)
             self._replace_input = True
 
-        # Base rows update (Windows Calculator style; no sub-tags)
         for base, (button, edit) in self.rows.items():
             is_active = (base == self.base) and (base != "FXP" or self.selected_fxp_idx == 0)
             button.setChecked(is_active)
@@ -3703,7 +3680,6 @@ class SimpleCalcWidget(QWidget):
                 placeholder="Int32",
             )
 
-        # Comparison rows update
         for idx, (spec_cmp, row_tuple) in enumerate(zip(engine.compare_specs, self._comparison_rows)):
             fmt, edit = row_tuple[0], row_tuple[1]
             is_active = self.base == "FXP" and self.selected_fxp_idx == idx + 1
@@ -3726,7 +3702,6 @@ class SimpleCalcWidget(QWidget):
                     edit.setText(cmp_text)
                     edit.setCursorPosition(0)
 
-        # Keypad enable/disable by radix
         radix = BASES.get(self.base, 10)
         for key, button in self._digit_buttons.items():
             button.setEnabled(self.base in ("REAL", "FXP") if key == "." else int(key, 16) < radix)

@@ -336,7 +336,7 @@ def test_mcucc_12_and_13_ergonomics_and_py311_subset():
     import rpkbin.mcucc.lang as lang_mod
 
     assert set(pkg.__all__) == {"CompileConfig", "CompileResult", "FunctionResult", "compile_file", "compile_source"}
-    assert set(lang_mod.__all__) == {"u8", "u16", "Ptr", "mem", "fn", "extern", "asm", "run_reference"}
+    assert set(lang_mod.__all__) == {"u8", "u16", "i8", "i16", "Ptr", "mem", "fn", "extern", "asm", "run_reference"}
 
     py312_only = "from rpkbin.mcucc.lang import u8\ndef f[T](a: u8) -> u8:\n    return a\n"
     with pytest.raises(SourceError):

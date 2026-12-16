@@ -145,9 +145,7 @@ class KernelTransport(QObject):
         self.reply_received.emit(request, payload)
 
     def _handle_publication(self, message):
-        # The owned frontend marks busy synchronously when submitting execution.
-        # IOPub and shell are independent channels: execute_input may arrive AFTER
-        # execute_reply. Treating that late notification as busy deadlocks the UI.
+        # Ref: ADR-0008 — mark busy on submit; late IOPub execute_input must not deadlock UI
         if message.get("msg_type") == "display_data":
             control = message.get("content", {}).get("data", {}).get(CONTROL_MIME)
             if control:

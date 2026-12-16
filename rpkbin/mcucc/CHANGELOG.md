@@ -4,6 +4,8 @@
 
 | 版本 | 使用者可見的變更 |
 |---|---|
+| 0.7.0 | 新增 `i8`／`i16` 有號整數與有號比較、`sext` 展開、執行期變數位移（`k >= 位寬` 飽和）、參數化 `bset`／`bclr`／`br_dec`／`bswap` 形式、`@fn(inline=True)`，以及 `CompileConfig.disabled_forms` 與 `--disable-form`。修正 `expand_msb0` 搭配 `bclr` 時的最高位元證明。 |
+| 0.6.0 | 新增 `source_lines`、`apply_rewrites`、`pool_overlay`、`split_live_ranges` 設定與對應 CLI 旗標，`RewriteRule`、`libcalls`、`expand_msb0`、`br_cmp`／`br_bit`、`ashr`、元組回傳、`@fn(auto_abi=…, inline_ops=…)`，以及 `bridge`、`synth`、`probe-flags`、`superopt`、`verify_assembly`。空 pool 時不再重試私有槽模式。 |
 | v7.4 | 載入 Target 時驗證載入／儲存的位址種類。編碼長度與宣告不符時，編譯、組譯及差異驗證回報含 form id 和兩個長度的 `TargetError`。文件釐清取樣、私有槽、分支、編碼器和 ABI 契約。 |
 | v7.3 | 補齊操作指南、AI 指南、語言與 Target 參考、錯誤目錄及可重現範例。 |
 | v7.2 | 新增 `park_policy` 與 `--park-policy`。可選最小輸出、優先堆疊或優先原配置。 |

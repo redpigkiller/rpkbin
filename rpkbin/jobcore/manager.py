@@ -111,8 +111,7 @@ class JobManager:
         self._listeners = []
         self._receiver_factory = None
 
-    # Snapshot the roster under _cond, then visit Jobs in ID order, one lock
-    # at a time. Never wait for a Job or receiver lock with _cond held.
+    # Ref: ADR-0001 — snapshot roster under _cond, visit Jobs in ID order one lock at a time
     @staticmethod
     def _require_no_job_event():
         if _JobEvents.held() is not None:
@@ -436,8 +435,7 @@ class JobManager:
                                     if blocked_priority is None:
                                         blocked_priority = job.priority
                                 continue
-                            # The scheduler never waits for a Job under _cond.
-                            # A busy higher-priority Job is reconsidered next pass.
+                            # Ref: ADR-0001 — scheduler never waits for a Job under _cond
                             if not job._events_lock.acquire(blocking=False):
                                 break
                             try:
@@ -955,8 +953,7 @@ class JobManager:
         scheduling_mode=None, history_only=False, log_lines=_UNSET, log_job_id=None,
         expected_attempt=None, expected_submission=None, apply_preferences=None,
     ):
-        # Targeted Log changes take only that Job's event lock. Bulk changes
-        # capture the roster under the manager lock and then visit Jobs individually.
+        # Ref: ADR-0001 — targeted Log uses Job lock; bulk snapshots under _cond first
         if log_lines is not _UNSET:
             lines = _integer(log_lines, "max_log_lines", minimum=1)
             if log_job_id is not None:
@@ -1060,7 +1057,6 @@ class JobManager:
                         result["history_error"] = "Requested attempt is no longer retained"
             for view in (row, detail if selected else None):
                 reason = reasons.get(job.id)
-                # Ignore reasons for a different attempt or a job that has started.
                 if view is not None and reason is not None and view["attempt_id"] == reason[0] and view["status"] == JobStatus.PENDING.value:
                     view["pending_code"], view["pending_reason"] = reason[1]
             snapshots.append(row)

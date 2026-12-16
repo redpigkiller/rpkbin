@@ -6,7 +6,7 @@ from itertools import permutations
 from .assemble import _arguments
 from .emit import _label_blocks
 from .errors import UnsupportedError
-from .expand import MInstr, _TargetRef, _expand_branch
+from .expand import MInstr, _TargetRef, _expand_br_dec, _expand_branch
 from .frames import _Builder
 from .target import T, units
 
@@ -22,7 +22,7 @@ def _renumber(mir, target, name):
                 labels[instruction._label] = target.local_label.format(fn=name, n=number)
                 number += 1
     return tuple(replace(m, _label=labels[m._label] if m._label is not None else None,
-                         values={k: labels.get(v, v) if m.op in ("jmp", "br") and any(isinstance(o, T) and o.name == k for o in m.form.operands) else v
+                         values={k: labels.get(v, v) if m.op in ("jmp", "br", "br_cmp", "br_bit", "br_dec") and any(isinstance(o, T) and o.name == k for o in m.form.operands) else v
                                  for k, v in m.values.items()}) for m in mir)
 
 
@@ -50,7 +50,7 @@ def _relax(mir, target, name):
             address += instruction.bytes
         changed = False
         for index, instruction in enumerate(sequence):
-            if instruction.op not in ("jmp", "br"):
+            if instruction.op not in ("jmp", "br", "br_cmp", "br_bit", "br_dec"):
                 continue
             try:
                 _arguments(instruction, addresses[index], labels)
@@ -59,30 +59,87 @@ def _relax(mir, target, name):
                 pass
             current = next(o for o in instruction.form.operands if isinstance(o, T))
             destination = instruction.values[current.name]
-            ordered = candidates(instruction)
-            forms = ordered[ordered.index(instruction.form) + 1:]
+            ordered = candidates(instruction) if instruction.op in ("jmp", "br") else []
+            forms = ordered[ordered.index(instruction.form) + 1:] if ordered else []
             if forms:
                 form = forms[0]
                 operand = next(o for o in form.operands if isinstance(o, T))
                 sequence[index] = replace(instruction, form=form, values={operand.name: destination})
-            elif instruction.op == "br" and target.long_branch == "invert_over_jump":
-                flag, value = next(iter(instruction.form.flags_read.items()))
-                opposite = [f for f in target.forms if f.op == "br" and safe(f, instruction) and f.flags_read == {flag: 1 - value}]
+            elif instruction.op in ("br", "br_cmp", "br_bit", "br_dec") and target.long_branch == "invert_over_jump":
                 jumps = [f for f in target.forms if f.op == "jmp" and safe(f, instruction) and any(isinstance(o, T) and o.abs_bits is not None for o in f.operands)]
-                if not opposite or not jumps:
-                    raise UnsupportedError(f"{name}: missing opposite branch/absolute jump for long conditional")
-                branch = min(opposite, key=lambda f: (f.bytes, target.forms.index(f)))
+                if not jumps:
+                    raise UnsupportedError(f"{name}: missing absolute jump for long conditional")
                 jump = min(jumps, key=lambda f: (f.bytes, target.forms.index(f)))
-                number = 1 + sum(m._label is not None for m in sequence)
-                skip = target.local_label.format(fn=name, n=number)
-                while skip in labels:
-                    number += 1
-                    skip = target.local_label.format(fn=name, n=number)
-                boperand = next(o for o in branch.operands if isinstance(o, T))
                 joperand = next(o for o in jump.operands if isinstance(o, T))
-                sequence[index:index + 1] = [replace(instruction, form=branch, values={boperand.name: skip}),
-                    replace(instruction, form=jump, values={joperand.name: destination}),
-                    replace(instruction, form=None, values={}, _label=skip)]
+                def _next_label(existing):
+                    number = 1 + sum(m._label is not None for m in sequence)
+                    candidate = target.local_label.format(fn=name, n=number)
+                    while candidate in existing:
+                        number += 1
+                        candidate = target.local_label.format(fn=name, n=number)
+                    return candidate
+                if instruction.op == "br":
+                    flag, value = next(iter(instruction.form.flags_read.items()))
+                    opposite = [f for f in target.forms if f.op == "br" and safe(f, instruction) and f.flags_read == {flag: 1 - value}]
+                    if not opposite:
+                        raise UnsupportedError(f"{name}: missing opposite branch/absolute jump for long conditional")
+                    branch = min(opposite, key=lambda f: (f.bytes, target.forms.index(f)))
+                    skip = _next_label(labels)
+                    boperand = next(o for o in branch.operands if isinstance(o, T))
+                    if boperand.rel_bits is not None:
+                        disp = jump.bytes + (branch.bytes if boperand.base == "start" else 0)
+                        if disp >= 1 << (boperand.rel_bits - 1):
+                            raise UnsupportedError(f"{name}: inverted branch cannot stride over absolute jump")
+                    sequence[index:index + 1] = [replace(instruction, form=branch, values={boperand.name: skip}),
+                        replace(instruction, form=jump, values={joperand.name: destination}),
+                        replace(instruction, form=None, values={}, _label=skip)]
+                else:
+                    inv = {"eq": "ne", "ne": "eq", "ltu": "geu", "geu": "ltu", "gtu": "leu", "leu": "gtu",
+                           "lts": "ges", "ges": "lts", "gts": "les", "les": "gts",
+                           "bit0": "bit1", "bit1": "bit0", "nz": "z", "z": "nz"}[instruction.form.cond]
+                    non_t_ops = [(o.name, getattr(o, "cls", None), type(o)) for o in instruction.form.operands if not isinstance(o, T)]
+                    opposite = [
+                        f for f in target.forms
+                        if f.op == instruction.op and f.width == instruction.form.width and f.cond == inv and safe(f, instruction)
+                        and [(o.name, getattr(o, "cls", None), type(o)) for o in f.operands if not isinstance(o, T)] == non_t_ops
+                    ]
+                    if opposite:
+                        branch = min(opposite, key=lambda f: (f.bytes, target.forms.index(f)))
+                        skip = _next_label(labels)
+                        boperand = next(o for o in branch.operands if isinstance(o, T))
+                        if boperand.rel_bits is not None:
+                            disp = jump.bytes + (branch.bytes if boperand.base == "start" else 0)
+                            if disp >= 1 << (boperand.rel_bits - 1):
+                                raise UnsupportedError(f"{name}: inverted fused branch cannot stride over absolute jump")
+                        new_vals = {**{k: v for k, v in instruction.values.items() if k != current.name}, boperand.name: skip}
+                        sequence[index:index + 1] = [replace(instruction, form=branch, values=new_vals),
+                            replace(instruction, form=jump, values={joperand.name: destination}),
+                            replace(instruction, form=None, values={}, _label=skip)]
+                    else:
+                        short_jumps = [f for f in target.forms if f.op == "jmp" and safe(f, instruction) and any(isinstance(o, T) and o.rel_bits is not None for o in f.operands)]
+                        if not short_jumps and instruction.op == "br_dec":
+                            short_jumps = [f for f in target.forms if f.op == "jmp" and safe(f, instruction)]
+                        if not short_jumps:
+                            raise UnsupportedError(f"{name}: missing short jump for long fused trampoline")
+                        short_jump = min(short_jumps, key=lambda f: (f.bytes, target.forms.index(f)))
+                        soperand = next(o for o in short_jump.operands if isinstance(o, T))
+                        if current.rel_bits is not None:
+                            tramp_disp = short_jump.bytes + (instruction.bytes if current.base == "start" else 0)
+                            if tramp_disp >= 1 << (current.rel_bits - 1):
+                                raise UnsupportedError(f"{name}: branch cannot reach fused trampoline")
+                        if soperand.rel_bits is not None:
+                            skip_disp = jump.bytes + (short_jump.bytes if soperand.base == "start" else 0)
+                            if skip_disp >= 1 << (soperand.rel_bits - 1):
+                                raise UnsupportedError(f"{name}: short jump cannot stride over absolute jump in trampoline")
+                        tramp = _next_label(labels)
+                        skip = _next_label({**labels, tramp: 0})
+                        sequence[index:index + 1] = [
+                            replace(instruction, values={**instruction.values, current.name: tramp}),
+                            replace(instruction, form=short_jump, values={soperand.name: skip}),
+                            replace(instruction, form=None, values={}, _label=tramp),
+                            replace(instruction, form=jump, values={joperand.name: destination}),
+                            replace(instruction, form=None, values={}, _label=skip),
+                        ]
             else:
                 raise UnsupportedError(f"{name}: branch to {destination!r} exceeds all declared ranges")
             changed = True
@@ -125,12 +182,19 @@ def _layout(function, blocks, locations, ctx, interfaces):
                 sequence = []
             else:
                 busy = frozenset(builder._units(points[bid,index]))
-                forms = [f for f in ctx.forms["jmp", 0] if not any(units(ctx.target, name) & busy for name in f.clobbers)]
+                forms = [f for f in ctx.forms.get(("jmp", 0), ()) if not any(units(ctx.target, name) & busy for name in f.clobbers)]
                 if not forms:
                     raise UnsupportedError(f"{function.name}: no jump form preserves live units in block {bid}")
                 form = min(forms, key=lambda f: (f.bytes, ctx.form_order[f.id]))
                 operand = next(o for o in form.operands if isinstance(o, T))
                 sequence = builder._tag([MInstr(form,{operand.name:_TargetRef(destination)}, _busy=busy)],bid,index,"jump")
+        elif term.op == "br_dec":
+            ctx._branch_targets = redirect(term.meta["true"]), redirect(term.meta["false"])
+            result = _expand_br_dec(ctx, term.meta["cond"], term.dst, term.args[0], locations,
+                                    builder._units(points[bid, index] - {term.dst}), following)
+            if result is None:
+                raise UnsupportedError(f"{function.name}: no br_dec sequence for block {bid}")
+            sequence = builder._tag(result.mir, bid, index, "branch")
         else:
             ctx._branch_targets = redirect(term.meta["true"]), redirect(term.meta["false"])
             result = _expand_branch(ctx, term.meta["cond"], *term.args, locations,

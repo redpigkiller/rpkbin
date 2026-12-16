@@ -7,11 +7,12 @@
 | Job | 環境 | 檢查內容 |
 |---|---|---|
 | `changes` | Ubuntu，Python 3.14 | 依 Git diff 與依賴圖決定執行的組別（共用設定或未知模組路徑一律全跑） |
-| `core` | Windows／Ubuntu，Python 3.11（`-e .`）／3.14（`-e ".[table]"`） | `tests/jobcore`、`tests/flow`、`tests/mapbv`、`tests/tablepack`、`tests/ci`；若存在 `scripts/test_sync_to_public.py` 則一併執行 `unittest` |
-| `wave` | Windows／Ubuntu，Python 3.11／3.14，Node.js 24（`pytest-xdist` `-n 2`） | `tests/wave`（Wave 後端、sources、archive 與前端 JavaScript 測試） |
-| `isasim` | Windows／Ubuntu，Python 3.11／3.14 | `tests/isasim` 與 `tests/isasim_gui`：包含 `isasim` 行為契約、差異測試、中立性 lint、`isasim_gui` 視覺化除錯器測試與雙語文件可執行範例 |
-| `mcucc` | Windows／Ubuntu，Python 3.11／3.14（`pytest-xdist` `-n auto`） | `tests/mcucc`：包含編譯器、靜態與差異驗證、`rpk-mcucc` CLI 與雙語文件可執行範例（測試步驟將 `PYTHONUTF8` 清空為 `""`） |
-| `calc` | Windows／Ubuntu，Python 3.11／3.14（Linux 安裝 `libegl1`、`libopengl0`） | `tests/calc`：使用 `QT_QPA_PLATFORM=offscreen` 測試運算、工作區、位元／定點數、Qt 元件與真實 IPython kernel |
+| `lint` | Ubuntu，Python 3.11 | `tools/ci/ruff_diff.py`（diff-line ratchet）與 `tools/ci/check_baseline_ratchet.py`（basedpyright shrink-only baseline） |
+| `core` | 對角矩陣：Ubuntu 3.11（`-e .`）／Windows 3.14（`-e ".[table]"`） | `tests/jobcore`、`tests/flow`、`tests/mapbv`、`tests/tablepack`、`tests/ci`；若存在 `scripts/test_sync_to_public.py` 則一併執行 `unittest` |
+| `wave` | 對角矩陣：Ubuntu 3.11／Windows 3.14，Node.js 24（`pytest-xdist` `-n 2`） | `tests/wave`（Wave 後端、sources、archive 與前端 JavaScript 測試） |
+| `isasim` | 對角矩陣：Ubuntu 3.11／Windows 3.14 | `tests/isasim` 與 `tests/isasim_gui`：包含 `isasim` 行為契約、差異測試、中立性 lint、`isasim_gui` 視覺化除錯器測試與雙語文件可執行範例 |
+| `mcucc` | 對角矩陣：Ubuntu 3.11／Windows 3.14（`pytest-xdist` `-n auto`） | `tests/mcucc`：包含編譯器、靜態與差異驗證、`rpk-mcucc` CLI 與雙語文件可執行範例（測試步驟將 `PYTHONUTF8` 清空為 `""`） |
+| `calc` | 對角矩陣：Ubuntu 3.11（Linux 安裝 `libegl1`、`libopengl0`）／Windows 3.14 | `tests/calc`：使用 `QT_QPA_PLATFORM=offscreen` 測試運算、工作區、位元／定點數、Qt 元件與真實 IPython kernel |
 | `package` | Windows／Ubuntu，Python 3.14（Linux 安裝 `libegl1`、`libopengl0`） | 先由 `python -m build` 建置 sdist 與 wheel，再由 `tools/ci/check_wheel.py` 在原始碼樹外建立全新 venv 驗證基本安裝與 `[all]` 安裝 |
 
 `core` 的 Python 3.11 安裝基本依賴，3.14 加入 `[table]`，分別涵蓋最低／最新支援版本與未安裝／已安裝 `brotli` 的執行路徑。`calc` 依賴獨立安裝，避免基本依賴缺漏被其他工具掩蓋。

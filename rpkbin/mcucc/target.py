@@ -7,7 +7,7 @@ from string import Formatter
 from types import MappingProxyType
 
 from .errors import TargetError
-from .opsem import _MSB0_FLAGS
+from .opsem import _MSB0_FLAGS, _SIGNED_BORROW_FLAGS
 
 
 def _fail(path, value, expected):
@@ -59,7 +59,7 @@ class R(metaclass=_DataType):
 
 
 @dataclass(frozen=True)
-class I(metaclass=_DataType):  # noqa: E742
+class I(metaclass=_DataType):
     name: str
     bits: int
     signed: bool = False
@@ -101,6 +101,17 @@ class Form(metaclass=_DataType):
     flags_write: dict | None = None
     clobbers: tuple = ()
     encode: object = None
+    steps: int = 1
+    cond: str | None = None
+
+
+@dataclass(frozen=True)
+class RewriteRule(metaclass=_DataType):
+    id: str
+    pattern: tuple
+    replacement: tuple
+    dead_flags: bool = False
+    guard: object = None
 
 
 @dataclass(frozen=True)
@@ -138,6 +149,8 @@ class SimBinding(metaclass=_DataType):
     halt_cells: tuple
     names: dict | None = None
     init: object = None
+    stack_bounds: dict | None = None
+    data_bounds: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -155,21 +168,30 @@ class Target(metaclass=_DataType):
     comment: str
     local_label: str
     label_def: str
+    imm_format: str = "auto"
+    libcalls: dict | None = None
+    expand_msb0: bool = False
+    rewrites: tuple = ()
+    auto_abi: bool = False
 
     def __post_init__(self):
         _validate(self)
 
 
 _ARGS = MappingProxyType({
-    **{op: ("dst", "a", "b") for op in ("add", "sub", "and", "or", "xor", "shl", "shr")},
-    **{op: ("dst", "a") for op in ("mov", "const", "not", "neg", "ld", "ld_ind")},
-    **{op: ("a", "b") for op in ("cmp", "st", "st_ind")},
+    **{op: ("dst", "a", "b") for op in ("add", "sub", "mul", "and", "or", "xor", "shl", "shr", "ashr", "bset", "bclr")},
+    **{op: ("dst", "a") for op in ("mov", "const", "not", "neg", "ld", "ld_ind", "zext", "sext", "trunc", "hi", "bswap", "br_dec")},
+    **{op: ("a", "b") for op in ("cmp", "st", "st_ind", "br_cmp", "br_bit")},
     "push": ("a",), "pop": ("dst",),
     **{op: () for op in ("jmp", "br", "call", "ret")},
 })
 
 
 def _seq(target, name, seen=()):
+    if not seen:
+        cache = getattr(target, "_seq_cache", None)
+        if cache is not None and name in cache:
+            return cache[name]
     if name in seen:
         _fail("target.aliases.parts", (*seen, name), "acyclic aliases")
     if name in {r.name for r in target.regs}:
@@ -181,17 +203,24 @@ def _seq(target, name, seen=()):
 
 
 def _width(target, name):
-    return len(_seq(target, name)) * target.cell_bits
+    cache = getattr(target, "_width_cache", None)
+    if cache is not None and name in cache:
+        return cache[name]
+    widths = {r.name: r.bits for r in target.regs}
+    return sum(widths[unit] for unit in _seq(target, name))
 
 
 def units(target, loc):
     if isinstance(loc, RegLoc):
         loc = loc.name
+    if isinstance(loc, str):
+        cache = getattr(target, "_units_cache", None)
+        if cache is not None and loc in cache:
+            return cache[loc]
+        return frozenset(_seq(target, loc))
     if isinstance(loc, SlotLoc):
         return frozenset(("slot", loc.kind, loc.key, i) for i in range(loc.first, loc.first + loc.n))
-    if isinstance(loc, MemLoc):
-        return frozenset((loc.space, loc.addr + i) for i in range(loc.n))
-    return frozenset(_seq(target, loc))
+    return frozenset((loc.space, loc.addr + i) for i in range(loc.n))
 
 
 def part(target, loc, which):
@@ -211,6 +240,14 @@ def part(target, loc, which):
     if len(sequence) != 2:
         _fail("location.part", loc, "two-cell alias")
     return sequence[0 if which == "hi" else -1]
+
+
+def can_part(target, loc):
+    if isinstance(loc, (SlotLoc, MemLoc)):
+        return loc.n == 2
+    if isinstance(loc, RegLoc):
+        return can_part(target, loc.name)
+    return len(_seq(target, loc)) == 2
 
 
 def _fields(template, path):
@@ -240,7 +277,7 @@ def _tuple_of(path, value, expected):
 
 
 def _declarations(target):
-    for name in ("name", "long_branch", "comment", "local_label", "label_def"):
+    for name in ("name", "long_branch", "comment", "local_label", "label_def", "imm_format"):
         _expect("target." + name, getattr(target, name), str)
     _expect("target.cell_bits", target.cell_bits, int)
     for field, model in zip(fields(target)[2:8], (Space, Reg, Alias, Cls, Flag, Form)):
@@ -256,11 +293,14 @@ def _declarations(target):
         for name in ("id", "op", "asm"):
             _expect(path + "." + name, getattr(form, name), str)
         _expect(path + ".width", form.width, int)
+        _expect(path + ".steps", form.steps, int)
         _expect(path + ".bind", form.bind, dict)
         for key, value in form.bind.items():
             _expect(path + ".bind.key", key, str)
             _expect(path + ".bind.value", value, str)
         _tuple_of(path + ".clobbers", form.clobbers, str)
+        if form.cond is not None:
+            _expect(path + ".cond", form.cond, str)
         for name, value_type in (("flags_read", int), ("flags_write", str)):
             mapping = getattr(form, name)
             if mapping is not None:
@@ -296,6 +336,7 @@ def _declarations(target):
                     _expect("target.abi.location.n", location.n, int)
                 elif not isinstance(location, str):
                     _fail("target.abi.location", location, "register or MemLoc")
+    _tuple_of("target.rewrites", target.rewrites, RewriteRule)
 
 
 def _validate(target):
@@ -321,8 +362,8 @@ def _validate(target):
     if sum(s.kind == "program" for s in target.spaces) != 1 or not any(s.kind == "data" for s in target.spaces):
         _fail("target.spaces", target.spaces, "one program space and at least one data space")
     for reg in target.regs:
-        if reg.bits != target.cell_bits:
-            _fail("target.regs.bits", reg.bits, target.cell_bits)
+        if reg.bits not in (target.cell_bits, target.cell_bits * 2):
+            _fail("target.regs.bits", reg.bits, f"{target.cell_bits} or {target.cell_bits * 2}")
     for alias in target.aliases:
         seq = _seq(target, alias.name)
         if len(alias.parts) < 2 or len(seq) != len(set(seq)):
@@ -340,7 +381,14 @@ def _validate(target):
         if form.op not in _ARGS:
             _fail(path + ".op", form.op, tuple(_ARGS))
         _integer(path + ".bytes", form.bytes, 1)
-        if form.width not in ((0,) if form.op in ("jmp", "br", "call", "ret") else (8, 16)):
+        _integer(path + ".steps", form.steps, 1)
+        if form.op in ("zext", "sext", "bswap"):
+            if form.width != target.cell_bits * 2:
+                _fail(path + ".width", form.width, target.cell_bits * 2)
+        elif form.op in ("trunc", "hi"):
+            if form.width != target.cell_bits:
+                _fail(path + ".width", form.width, target.cell_bits)
+        elif form.width not in ((0,) if form.op in ("jmp", "br", "call", "ret") else (8, 16)):
             _fail(path + ".width", form.width, "operation width")
         operands = {o.name: o for o in form.operands}
         if len(operands) != len(form.operands) or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", o) for o in operands):
@@ -367,6 +415,15 @@ def _validate(target):
                 if isinstance(operand, P):
                     if operand.space not in spaces or spaces[operand.space].kind != "data" or ow != spaces[operand.space].addr_bits:
                         _fail(subpath, operand, "pointer class matching data address width")
+                elif form.op in ("zext", "sext") and operand.name == form.bind["a"]:
+                    if ow != target.cell_bits:
+                        _fail(subpath, operand, f"register width {target.cell_bits}")
+                elif form.op in ("trunc", "hi") and operand.name == form.bind["a"]:
+                    if ow != target.cell_bits * 2:
+                        _fail(subpath, operand, f"register width {target.cell_bits * 2}")
+                elif form.op in ("shl", "shr", "ashr") and operand.name == form.bind["b"]:
+                    if ow not in (target.cell_bits, form.width):
+                        _fail(subpath, operand, f"register width {target.cell_bits} or {form.width}")
                 elif ow != form.width:
                     _fail(subpath, operand, f"register width {form.width}")
             elif isinstance(operand, I):
@@ -389,16 +446,41 @@ def _validate(target):
             else:
                 _fail(subpath, operand, "R/I/M/P/T operand")
         nt = sum(isinstance(o, T) for o in form.operands)
-        if nt != int(form.op in ("jmp", "br", "call")):
+        if nt != int(form.op in ("jmp", "br", "br_cmp", "br_bit", "br_dec", "call")):
             _fail(path + ".operands", form.operands, "target operand only for jump/branch/call")
+        if form.op in ("bset", "bclr"):
+            if not isinstance(operands[form.bind["dst"]], R) or not isinstance(operands[form.bind["a"]], R) or not isinstance(operands[form.bind["b"]], I):
+                _fail(path + ".operands", form.operands, f"register dst/a and bit-index immediate b for {form.op}")
+            bit_op = operands[form.bind["b"]]
+            if (bit_op.values is None and 1 << bit_op.bits > form.width) or (bit_op.values is not None and any(not 0 <= v < form.width for v in bit_op.values)):
+                _fail(path + ".operands." + bit_op.name, bit_op, f"bit index within width {form.width}")
+        if form.op == "bswap":
+            if not isinstance(operands[form.bind["dst"]], R) or not isinstance(operands[form.bind["a"]], R):
+                _fail(path + ".operands", form.operands, "register dst and a for bswap")
+        if form.op == "br_cmp":
+            if form.cond not in ("eq", "ne", "ltu", "leu", "gtu", "geu", "lts", "les", "gts", "ges"):
+                _fail(path + ".cond", form.cond, "eq, ne, ltu, leu, gtu, geu, lts, les, gts or ges")
+        elif form.op == "br_bit":
+            if form.cond not in ("bit0", "bit1"):
+                _fail(path + ".cond", form.cond, "bit0 or bit1")
+            if not isinstance(operands[form.bind["a"]], R) or not isinstance(operands[form.bind["b"]], I):
+                _fail(path + ".operands", form.operands, "register a and bit-index immediate b for br_bit")
+        elif form.op == "br_dec":
+            if form.cond not in ("nz", "z"):
+                _fail(path + ".cond", form.cond, "nz or z")
+            if not isinstance(operands[form.bind["dst"]], R) or not isinstance(operands[form.bind["a"]], R):
+                _fail(path + ".operands", form.operands, "register dst and a for br_dec")
+        elif form.cond is not None:
+            _fail(path + ".cond", form.cond, "None")
         reads, writes = form.flags_read or {}, form.flags_write or {}
         if (form.op == "br" and len(reads) != 1) or (form.op != "br" and reads) or any(k not in known_flags or v not in (0, 1) for k, v in reads.items()):
             _fail(path + ".flags_read", reads, "one declared flag for branch only")
         if any(k not in known_flags or v not in ("zero", "carry", "borrow", "nborrow", "borrow_msb0",
-                                                "nborrow_msb0", "shift_out", "undef") for k, v in writes.items()):
+                                                "nborrow_msb0", "borrow_signed", "nborrow_signed",
+                                                "shift_out", "undef") for k, v in writes.items()):
             _fail(path + ".flags_write", writes, "declared flag and semantic word")
-        if form.op not in ("sub", "cmp") and any(v in _MSB0_FLAGS for v in writes.values()):
-            _fail(path + ".flags_write", writes, f"conditional borrow semantics require sub or cmp, got {form.op!r}")
+        if form.op not in ("sub", "cmp") and any(v in (_MSB0_FLAGS | _SIGNED_BORROW_FLAGS) for v in writes.values()):
+            _fail(path + ".flags_write", writes, f"borrow semantics require sub or cmp, got {form.op!r}")
         if any(c not in registers for c in form.clobbers):
             _fail(path + ".clobbers", form.clobbers, "existing registers")
         if form.encode is not None and not callable(form.encode):
@@ -443,8 +525,71 @@ def _validate(target):
         _fail("target.local_label", target.local_label, "one fn and one n placeholder")
     if not re.fullmatch(r"[A-Za-z_.][A-Za-z0-9_.]*", target.local_label.format(fn="sample", n=1)):
         _fail("target.local_label", target.local_label, "valid label identifier")
+    if target.imm_format not in ("auto", "hex", "hex_pad"):
+        _fail("target.imm_format", target.imm_format, "auto, hex or hex_pad")
+    if type(target.expand_msb0) is not bool:
+        _fail("target.expand_msb0", target.expand_msb0, "bool")
+    if type(target.auto_abi) is not bool:
+        _fail("target.auto_abi", target.auto_abi, "bool")
+    if target.libcalls is not None:
+        if not isinstance(target.libcalls, dict):
+            _fail("target.libcalls", target.libcalls, "mapping of (op, width) to libcall spec or None")
+        for key, spec in target.libcalls.items():
+            if not isinstance(key, tuple) or len(key) != 2 or key[0] not in ("mul", "div", "mod", "sdiv", "smod") or key[1] not in (8, 16):
+                _fail("target.libcalls.key", key, "(op, width) with op in mul/div/mod/sdiv/smod and width 8/16")
+            if not isinstance(spec, dict) or not {"name", "args", "ret", "clobbers"} <= set(spec) or not isinstance(spec["name"], str) or not spec["name"]:
+                _fail("target.libcalls.spec", spec, "libcall dict with name, args, ret, clobbers")
+            for loc in spec["args"]:
+                check_loc(loc, key[1])
+            ret_spec = spec["ret"]
+            if ret_spec is not None:
+                check_loc(ret_spec, key[1])
+            for name_key in ("clobbers", "preserves"):
+                regs = spec.get(name_key, ())
+                if not isinstance(regs, tuple) or any(r not in registers for r in regs):
+                    _fail(f"target.libcalls.{name_key}", regs, "tuple of declared registers")
     if _fields(target.label_def, "target.label_def") != ("name",):
         _fail("target.label_def", target.label_def, "one name placeholder")
+    rule_ids = set()
+    for index, rule in enumerate(target.rewrites):
+        rpath = f"target.rewrites[{index}]"
+        if not isinstance(rule.id, str) or not rule.id or rule.id in rule_ids:
+            _fail(rpath + ".id", rule.id, "unique nonempty rule id")
+        rule_ids.add(rule.id)
+        if not isinstance(rule.pattern, tuple) or not rule.pattern or any(not isinstance(p, dict) for p in rule.pattern):
+            _fail(rpath + ".pattern", rule.pattern, "nonempty tuple of pattern dicts")
+        if not isinstance(rule.replacement, tuple) or any(
+            not isinstance(step, tuple) or len(step) != 2 or not isinstance(step[0], str) or step[0] not in form_ids or not isinstance(step[1], dict)
+            for step in rule.replacement
+        ):
+            _fail(rpath + ".replacement", rule.replacement, "tuple of (declared form_id, values dict)")
+        if type(rule.dead_flags) is not bool:
+            _fail(rpath + ".dead_flags", rule.dead_flags, "bool")
+        if rule.guard is not None and not callable(rule.guard):
+            _fail(rpath + ".guard", rule.guard, "callable or None")
+    for attr in ("_seq_cache", "_width_cache", "_units_cache"):
+        object.__setattr__(target, attr, None)
+    seq_cache = {r.name: _seq(target, r.name) for r in (*target.regs, *target.aliases)}
+    widths = {r.name: r.bits for r in target.regs}
+    width_cache = {name: sum(widths[u] for u in seq) for name, seq in seq_cache.items()}
+    units_cache = {name: frozenset(seq) for name, seq in seq_cache.items()}
+    object.__setattr__(target, "_seq_cache", seq_cache)
+    object.__setattr__(target, "_width_cache", width_cache)
+    object.__setattr__(target, "_units_cache", units_cache)
+
+
+def _validate_bounds(path, bounds, spaces, cell_bits):
+    if bounds is None:
+        return
+    if not isinstance(bounds, dict):
+        _fail(path, bounds, "mapping of data space to (low, high) or None")
+    for space, interval in bounds.items():
+        if (space not in spaces or spaces[space].kind != "data" or not isinstance(interval, tuple)
+                or len(interval) != 2 or any(type(v) is not int for v in interval)):
+            _fail(f"{path}[{space!r}]", interval, "valid data space and integer (low, high) bounds")
+        low, high = interval
+        if low < 0 or low > high or high >= 1 << spaces[space].addr_bits:
+            _fail(f"{path}[{space!r}]", interval, "in-range inclusive (low, high) bounds")
 
 
 def load_target_file(path):
@@ -459,8 +604,15 @@ def load_target_file(path):
     binding, stubs = namespace.get("SIM"), namespace.get("STUBS")
     if binding is not None and not isinstance(binding, SimBinding):
         _fail("SIM", binding, "SimBinding or None")
-    if stubs is not None and (not isinstance(stubs, dict) or any(not isinstance(k, str) or not isinstance(v, tuple) or any(type(c) is not int or not 0 <= c < 1 << target.cell_bits for c in v) for k, v in stubs.items())):
-        _fail("STUBS", stubs, "mapping of names to cell tuples")
+    if binding is not None:
+        spaces = {s.name: s for s in target.spaces}
+        _validate_bounds("SIM.stack_bounds", binding.stack_bounds, spaces, target.cell_bits)
+        _validate_bounds("SIM.data_bounds", binding.data_bounds, spaces, target.cell_bits)
+    if stubs is not None and (not isinstance(stubs, dict) or any(
+            not isinstance(k, str) or (
+                not callable(v) and (not isinstance(v, tuple) or any(type(c) is not int or not 0 <= c < 1 << target.cell_bits for c in v)))
+            for k, v in stubs.items())):
+        _fail("STUBS", stubs, "mapping of names to cell tuples or callables")
     return target, binding, stubs
 
 

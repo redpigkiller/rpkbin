@@ -139,8 +139,7 @@ def ask(parent, title, text, buttons, default, lang="en_US", *, icon=None):
     box.setText(text)
     box.setStandardButtons(buttons)
     if buttons == (QMessageBox.StandardButton.Apply | QMessageBox.StandardButton.Cancel):
-        # Set the child policy directly so an inherited Windows layout is rebuilt.
-        # KDE ordering puts Apply before Cancel, preserving standard return values.
+        # Ref: ADR-0008 — force KDE button-layout on child QDialogButtonBox (Apply before Cancel)
         box.findChild(QDialogButtonBox).setStyleSheet("QDialogButtonBox { button-layout: 2; }")
     box.setTextFormat(Qt.TextFormat.PlainText)
     box.setDefaultButton(default)

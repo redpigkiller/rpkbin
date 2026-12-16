@@ -28,10 +28,6 @@ def _as_index(val: object, what: str = "index") -> int:
     return operator.index(val)
 
 
-# ---------------------------------------------------------------------------
-# _BVBase  — shared logic for MapBV, MapBVExpr
-# ---------------------------------------------------------------------------
-
 class _BVBase(ABC):
     """Mixin providing &, |, ^, ~, <<, >> operators."""
     __slots__ = ()
@@ -48,8 +44,6 @@ class _BVBase(ABC):
     @abstractmethod
     def width(self) -> int:
         ...
-
-    # -- dunder -------------------------------------------------------------
 
     def __len__(self) -> int:
         return self.width
@@ -87,8 +81,6 @@ class _BVBase(ABC):
             return False
         return self.value == idx
 
-    # -- operators ---------------------------------------------------------
-
     def to_hex(self) -> str:
         """Return value as hex string, e.g. ``'0x000F'``."""
         ndigits = (self.width + 3) // 4
@@ -104,8 +96,6 @@ class _BVBase(ABC):
         if spec == "bin":
             return self.to_bin()
         return format(self.value, spec)
-
-    # -- formatting ---------------------------------------------------------
 
     def _binary(self, op: str, other, reflected: bool = False):
         if isinstance(other, _BVBase):
@@ -163,10 +153,6 @@ class _BVBase(ABC):
         return self._shift(">>", n)
 
 
-# ---------------------------------------------------------------------------
-# MapBVExpr  — logic expression node
-# ---------------------------------------------------------------------------
-
 class MapBVExpr(_BVBase):
     """Represents a combinational logic expression.
 
@@ -181,8 +167,6 @@ class MapBVExpr(_BVBase):
         self._width = width
         self._mask = (1 << self._width) - 1
 
-    # -- resolve helper -----------------------------------------------------
-
     @staticmethod
     def _resolve(operand: MapBV | MapBVExpr | int, ctx: dict[str, int] | None = None) -> int:
         if isinstance(operand, int):
@@ -190,8 +174,6 @@ class MapBVExpr(_BVBase):
         if ctx is not None:
             return operand.eval(ctx)
         return operand.value
-
-    # -- value / eval -------------------------------------------------------
 
     @property
     def value(self) -> int:
@@ -238,9 +220,6 @@ class MapBVExpr(_BVBase):
     def __repr__(self) -> str:
         return f"<MapBVExpr {self._format_expr()} width={self._width} value={self.to_hex()}>"
 
-# ---------------------------------------------------------------------------
-# MapBV  — the main BitVector class
-# ---------------------------------------------------------------------------
 
 class MapBV(_BVBase):
     __slots__ = (
@@ -263,24 +242,20 @@ class MapBV(_BVBase):
         low = _as_index(low, "low")
         value = operator.index(value)
         if parent is None or isinstance(parent, str):
-            # New instance
             if low != 0:
                 raise ValueError(f"Standalone MapBV must have low=0, got low={low}")
             
-            # 1. width
             self._width = high - low + 1
             if self._width <= 0:
                 raise ValueError(f"Invalid range [{high}:{low}]: width must be > 0, got {self._width}")
             self._low = low
             self._high = high
 
-            # 2. raw_value
             if not 0 <= value < (1 << self._width):
                 max_val = (1 << self._width) - 1
                 raise ValueError(f"Value 0x{value:X} out of bounds for {self._width}-bit MapBV (max 0x{max_val:X})")
             self._raw_value = value
 
-            # 3. name
             if parent is None:
                 self._name = "Constant"
                 self._parent = None
@@ -294,20 +269,17 @@ class MapBV(_BVBase):
                 self._kind = "VAR"
 
         elif isinstance(parent, MapBV):
-            # 1. width
             self._width = high - low + 1
             if not (parent.low <= low <= high <= parent.high):
                 raise IndexError(f"Slice [{high}:{low}] out of bounds for {parent.name}[{parent.high}:{parent.low}]")
             self._low = low
             self._high = high
             
-            # 2. raw_value
             if not 0 <= value < (1 << self._width):
                 max_val = (1 << self._width) - 1
                 raise ValueError(f"Value 0x{value:X} out of bounds for {self._width}-bit MapBV (max 0x{max_val:X})")
             self._raw_value = value
             
-            # 3. name
             self._name = f"{parent.name}[{high}:{low}]"
             self._parent = parent
             self._kind = "SLICE"
@@ -317,10 +289,7 @@ class MapBV(_BVBase):
 
         self._mask = (1 << self._width) - 1
 
-        # Linking state
         self._link_bv_list: list[MapBV] = []
-
-    # -- basic properties ---------------------------------------------------
 
     @property
     def name(self) -> str:
@@ -349,8 +318,6 @@ class MapBV(_BVBase):
     @property
     def is_linked(self) -> bool:
         return len(self._link_bv_list) != 0
-
-    # -- value access -------------------------------------------------------
 
     @property
     def value(self) -> int:
@@ -421,8 +388,6 @@ class MapBV(_BVBase):
             return
         self.value = val
 
-    # -- linking ------------------------------------------------------------
-
     def _write_targets(self) -> list[tuple[int, int] | None]:
         """Return underlying writable bits in LSB-first order."""
         if self._kind == "CONST":
@@ -461,8 +426,6 @@ class MapBV(_BVBase):
             raise ValueError("Linked parts contain overlapping writable bits")
         self._link_bv_list = list(parts)
 
-    # -- slicing ------------------------------------------------------------
-
     def __getitem__(self, key: int | slice) -> MapBV:
         """``bv[high:low]`` or ``bv[bit]`` → child MapBV (inclusive both ends)."""
         if isinstance(key, slice):
@@ -492,8 +455,6 @@ class MapBV(_BVBase):
         """``bv[high:low] = n`` / ``bv[bit] = n`` writes through to this MapBV."""
         self[key].value = val
 
-    # -- symbolic eval ------------------------------------------------------
-
     def eval(self, ctx: dict) -> int:
         """Evaluate this MapBV symbolically using the context dict.
 
@@ -513,7 +474,6 @@ class MapBV(_BVBase):
                 result = (result << child.width) | child.eval(ctx)
             return result
 
-        # Try name key; fall back to current value
         if self._name in ctx:
             v = operator.index(ctx[self._name])
             if not 0 <= v <= self._mask:
@@ -523,8 +483,6 @@ class MapBV(_BVBase):
             return v
 
         return self._raw_value
-
-    # -- human-readable representation -------------------------------------
 
     def __str__(self) -> str:
         """Return a human-readable layout of this MapBV.
@@ -560,10 +518,6 @@ class MapBV(_BVBase):
         linked = " linked" if self._link_bv_list else ""
         return f"<MapBV {self._kind}{linked} {label} value={self.to_hex()}>"
 
-
-# ---------------------------------------------------------------------------
-# Factory functions  — preferred user-facing API
-# ---------------------------------------------------------------------------
 
 def const(value: int, width: int) -> MapBV:
     """Create a constant (immutable) MapBV.

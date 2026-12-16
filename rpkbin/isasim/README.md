@@ -8,7 +8,7 @@ English documentation: [isasim Quickstart](../../docs/en/isasim/README.md) Â· ç¹
 
 ```python
 mcu = MCU(name)
-image = assemble(mcu, source, *, filename="<string>", include_paths=(), defines=None, endian=None, case_sensitive_names=None)
+image = assemble(mcu, source, *, filename="<string>", include_paths=(), defines=None, endian=None, case_sensitive_names=None, undefined_if_as_zero=None, external_symbols=None)
 with Simulator(mcu, *, trace_reads=False, history=1000) as sim:
     sim.load_assembly(image)
     result = sim.run(max_steps=100)

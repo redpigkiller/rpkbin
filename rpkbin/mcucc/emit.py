@@ -31,9 +31,17 @@ def _render(instruction, target):
     for operand in instruction.form.operands:
         value = instruction.values[operand.name]
         if isinstance(operand, I):
-            value = str(value) if value < 10 else hex(value)
+            if instruction.form.op in ("br_bit", "bset", "bclr") and operand.name == instruction.form.bind.get("b"):
+                value = str(value)
+            elif target.imm_format == "hex":
+                value = hex(value)
+            elif target.imm_format == "hex_pad":
+                value = "0x" + format(value, f"0{(operand.bits + 3) // 4}x")
+            else:
+                value = str(value) if value < 10 else hex(value)
         elif isinstance(operand, M):
             bits = operand.bits or next(s.addr_bits for s in target.spaces if s.name == operand.space)
             value = "0x" + format(value.addr, f"0{(bits + 3) // 4}x")
         values[operand.name] = value
-    return "    " + instruction.form.asm.format(**values)
+    rendered = instruction.form.asm.format(**values)
+    return "\n".join("    " + line for line in rendered.split("\n"))

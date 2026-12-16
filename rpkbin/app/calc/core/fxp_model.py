@@ -209,8 +209,7 @@ def make_fxp_from_raw_uint(
     """Construct an RpkFixed directly from its wl-bit unsigned bit pattern."""
     mask = (1 << spec.wl) - 1
     u = int(uint_val) & mask
-    # For signed APyFixed(bits=wl), pass the wl-bit pattern `u` directly.
-    # For unsigned RpkFixed(bits=wl+1), MSB (bit wl) is 0, so passing `u` gives exact positive value!
+    # Ref: ADR-0007 — unsigned RpkFixed uses bits=wl+1 with MSB=0
     obj = RpkFixed(u, bits=spec.apy_bits, int_bits=spec.apy_int_bits)
     obj.is_unsigned = not spec.signed
     obj.hw_wl = spec.wl
@@ -273,18 +272,15 @@ def make_fxp(
         raise ValueError("Specify a GUI FXP format, e.g. Q4.12")
     spec = FormatEngine.parse(fmt)
 
-    # Raw hex / binary string
     if isinstance(value_or_fmt, str):
         t = value_or_fmt.strip()
         if t.lstrip("+-").lower().startswith(("0x", "0b")):
             u = _parse_bit_string(t, spec)
             return make_fxp_from_raw_uint(u, spec)
-        # Numeric string
         real_v = Decimal(t)
         u, sat = _quantize_real_to_raw_int(real_v, spec, quant=quant, overflow=overflow)
         return make_fxp_from_raw_uint(u, spec, target_real=real_v, is_saturated=sat)
 
-    # Scalar numeric or APyFixed
     if isinstance(value_or_fmt, (int, float, np.number, apy.APyFixed)):
         u, sat = _quantize_real_to_raw_int(value_or_fmt, spec, quant=quant, overflow=overflow)
         return make_fxp_from_raw_uint(u, spec, target_real=value_or_fmt, is_saturated=sat)
@@ -342,7 +338,6 @@ def make_fxp(
         arr.quantized_bits = np.array(flat_uints, dtype=object).reshape(value_or_fmt.shape)
         return arr
 
-    # Array / Matrix (list, tuple, ndarray)
     np_arr = np.asarray(value_or_fmt, dtype=object)
 
     if np_arr.ndim == 0:
@@ -438,14 +433,12 @@ def reformat_value(
     if pin == "hex" and not isinstance(obj, (apy.APyFixed, apy.APyFixedArray)):
         raise TypeError("Hex pin requires an existing FXP format; use APyFixed for raw bit-pattern initialization")
 
-    # Scalar case
     if not isinstance(obj, (np.ndarray, apy.APyFixedArray, list, tuple)):
         if pin == "hex":
             old_spec = extract_spec(obj)
             u = raw_uint_from_apy_scalar(obj, old_spec)
             return make_fxp_from_raw_uint(u, spec)
         else:
-            # Pin Real Value
             u, sat = _quantize_real_to_raw_int(
                 obj, spec, quant=quant, overflow=overflow
             )
@@ -453,7 +446,6 @@ def reformat_value(
                 u, spec, target_real=obj, is_saturated=sat
             )
 
-    # Array case
     if isinstance(obj, apy.APyFixedArray):
         if pin == "hex":
             old_spec = extract_spec(obj)
@@ -691,7 +683,7 @@ def build_inspector_snapshot(
         raise TypeError("FXP Inspector snapshots require an FXP value")
     spec = parent_spec if parent_spec is not None else extract_spec(scalar_obj)
     if parent_spec is not None and not parent_spec.signed:
-        # Element extracted from an unsigned RpkFixedArray has bits=wl+1.
+        # Ref: ADR-0007 — unsigned RpkFixedArray element has bits=wl+1
         uint_val = int(scalar_obj.to_bits()) & ((1 << spec.wl) - 1)
     else:
         uint_val = raw_uint_from_apy_scalar(scalar_obj, spec)

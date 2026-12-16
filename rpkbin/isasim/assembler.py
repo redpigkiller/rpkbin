@@ -78,7 +78,7 @@ def _instruction_payload(ins):
 def _dialect_payload(dialect):
     if dialect == _DEFAULT_DIALECT:
         return None
-    return {
+    data = {
         "suffix_radix": dialect.suffix_radix,
         "allow_alpha_leading_hex": dialect.allow_alpha_leading_hex,
         "prefix_radix": dialect.prefix_radix,
@@ -93,6 +93,11 @@ def _dialect_payload(dialect):
         "endian": dialect.endian,
         "case_sensitive_names": dialect.case_sensitive_names,
     }
+    if dialect.noop_directives:
+        data["noop_directives"] = list(dialect.noop_directives)
+    if dialect.undefined_if_as_zero:
+        data["undefined_if_as_zero"] = True
+    return data
 
 
 def _pseudo_payload(pseudo):
@@ -133,7 +138,15 @@ def _name_key(case_sensitive_names):
 
 
 class _Source:
-    def __init__(self, filename, case_sensitive_names, dialect=_DEFAULT_DIALECT):
+    def __init__(
+        self,
+        filename,
+        case_sensitive_names,
+        dialect=_DEFAULT_DIALECT,
+        *,
+        undefined_if_as_zero=False,
+        external_symbols=None,
+    ):
         self.filename = filename
         self.line = 1
         self.chain = ()
@@ -149,6 +162,9 @@ class _Source:
         self.layout_values = {}
         self.name_key = _name_key(case_sensitive_names)
         self.dialect = dialect
+        self.undefined_if_as_zero = undefined_if_as_zero
+        self.external_symbols = {} if external_symbols is None else external_symbols
+        self.in_pass1 = False
 
     def fail(self, reason):
         chain = f" (included from {' -> '.join(self.chain)})" if self.chain else ""
@@ -194,36 +210,46 @@ class _Source:
                     f"reassignable symbol {node.id!r} has no resolvable value here"
                 )
             if without_labels and name in self.label_names:
-                self.fail(f"layout expression may not depend on label {node.id!r}")
-            if name in self.labels:
+                if name in self.external_symbols:
+                    result = self.external_symbols[name]
+                else:
+                    self.fail(f"layout expression may not depend on label {node.id!r}")
+            elif name in self.labels:
                 return self.labels[name]
-            values = self.layout_values if without_labels else self.values
-            if name in values:
-                return values[name]
-            if name not in self.constants:
-                self.fail(f"unknown name {node.id!r}")
-            if name in stack or len(stack) > 64:
-                self.fail(f"cyclic constant {node.id!r}")
-            expression = self.constants[name]
-            if isinstance(expression, str):
-                saved_addr = self.current_addr
-                saved_sets = self.set_values
-                self.set_values = {}
-                if name in self.const_addrs:
-                    self.current_addr = self.const_addrs[name]
-                elif self.dialect.current_addr_symbol is not None:
-                    self.current_addr = None
-                try:
-                    result = self.expression(
-                        expression, (*stack, name), without_labels=without_labels
-                    )
-                finally:
-                    self.current_addr = saved_addr
-                    self.set_values = saved_sets
             else:
-                result = expression
-            values[name] = result
-            return result
+                values = self.layout_values if without_labels else self.values
+                if name in values:
+                    return values[name]
+                if name in self.constants:
+                    if name in stack or len(stack) > 64:
+                        self.fail(f"cyclic constant {node.id!r}")
+                    expression = self.constants[name]
+                    if isinstance(expression, str):
+                        saved_addr = self.current_addr
+                        saved_sets = self.set_values
+                        self.set_values = {}
+                        if name in self.const_addrs:
+                            self.current_addr = self.const_addrs[name]
+                        elif self.dialect.current_addr_symbol is not None:
+                            self.current_addr = None
+                        try:
+                            result = self.expression(
+                                expression, (*stack, name), without_labels=without_labels
+                            )
+                        finally:
+                            self.current_addr = saved_addr
+                            self.set_values = saved_sets
+                    else:
+                        result = expression
+                    if without_labels or not self.in_pass1:
+                        values[name] = result
+                    return result
+                if name in self.external_symbols:
+                    result = self.external_symbols[name]
+                elif conditional and self.undefined_if_as_zero:
+                    return 0
+                else:
+                    self.fail(f"unknown name {node.id!r}")
         elif (
             conditional
             and isinstance(node, _ast.UnaryOp)
@@ -443,7 +469,7 @@ def _operand_names(entry, source):
     return tables
 
 
-def _dedup_instruction_matches(matches):
+def _dedup_instruction_matches(matches, *, ignore_fixed=True):
     deduped = []
     seen_by_name = {}
     for ins, arguments in matches:
@@ -454,7 +480,7 @@ def _dedup_instruction_matches(matches):
                 val.strip() if isinstance(val, str) else val,
             )
             for key, val in sorted(arguments.items())
-            if not (key in ops and ops[key].fixed is not None)
+            if not (ignore_fixed and key in ops and ops[key].fixed is not None)
         )
         prior = seen_by_name.setdefault(ins["name"], [])
         if any(existing == sig for existing in prior):
@@ -462,6 +488,71 @@ def _dedup_instruction_matches(matches):
         prior.append(sig)
         deduped.append((ins, arguments))
     return deduped
+
+
+def _filter_real_candidates(candidates, source, rejections, *, check_range):
+    kept = []
+    for ins, arguments in candidates:
+        for letter, operand in ins.get("operands", {}).items():
+            if letter not in arguments:
+                continue
+            argument = arguments[letter]
+            if not isinstance(argument, str):
+                continue
+            need_fixed = operand.fixed is not None
+            need_range = check_range and operand.range is not None
+            if not (need_fixed or need_range):
+                continue
+            try:
+                value = source.expression(argument, without_labels=True)
+            except AssemblyError as error:
+                rejections.append(f"{ins['name']}: {error}")
+                break
+            if need_fixed and value != operand.fixed:
+                rejections.append(
+                    f"{ins['name']}: operand {letter}={value} must equal {operand.fixed}"
+                )
+                break
+            if check_range and operand.range is not None:
+                lo, hi = operand.range
+                if not lo <= value <= hi or (value - operand.bias) % operand.scale != 0:
+                    rejections.append(
+                        f"{ins['name']}: operand {letter}={value} outside range {lo}..{hi}"
+                    )
+                    break
+        else:
+            kept.append((ins, arguments))
+    return kept
+
+
+def _filter_pseudo_candidates(candidates, source, rejections):
+    kept = []
+    for pseudo, arguments in candidates:
+        for field, operand in pseudo.get("operands", {}).items():
+            if operand.names is not None:
+                continue
+            if operand.range is None and operand.fixed is None:
+                continue
+            try:
+                value = source.expression(arguments[field], without_labels=True)
+            except AssemblyError as error:
+                rejections.append(f"pseudo {pseudo['syntax']!r}: {error}")
+                break
+            if operand.fixed is not None and value != operand.fixed:
+                rejections.append(
+                    f"pseudo {pseudo['syntax']!r}: operand {field}={value} must equal {operand.fixed}"
+                )
+                break
+            if operand.range is not None:
+                lo, hi = operand.range
+                if not lo <= value <= hi:
+                    rejections.append(
+                        f"pseudo {pseudo['syntax']!r}: operand {field}={value} outside range {lo}..{hi}"
+                    )
+                    break
+        else:
+            kept.append((pseudo, arguments))
+    return kept
 
 
 def _expand_statement(text, template_index, pseudo_index, source, depth=0):
@@ -472,16 +563,15 @@ def _expand_statement(text, template_index, pseudo_index, source, depth=0):
     cand_templates = (*t_buckets.get(head, ()), *t_wild) if head is not None else t_wild
     cand_pseudos = (*p_buckets.get(head, ()), *p_wild) if head is not None else p_wild
 
-    real_matches, rejections = [], []
+    stage1_real, rejections = [], []
     for ins, pattern, names in cand_templates:
         match = pattern.fullmatch(text)
         if match is None:
             continue
         arguments = match.groupdict()
-        for letter, operand in ins.get("operands", {}).items():
-            if letter not in arguments:
-                continue
-            argument = arguments[letter]
+        ops = ins.get("operands", {})
+        for letter, argument in list(arguments.items()):
+            operand = ops.get(letter)
             if letter in names:
                 key = source.name_key(argument.strip())
                 if key not in names[letter]:
@@ -490,30 +580,35 @@ def _expand_statement(text, template_index, pseudo_index, source, depth=0):
                     )
                     break
                 value = names[letter][key]
-            elif operand.range is not None or operand.fixed is not None:
+                if (
+                    operand is not None
+                    and operand.fixed is not None
+                    and value != operand.fixed
+                ):
+                    rejections.append(
+                        f"{ins['name']}: operand {letter}={value} must equal {operand.fixed}"
+                    )
+                    break
+                if operand is not None and operand.range is not None:
+                    lo, hi = operand.range
+                    if (
+                        not lo <= value <= hi
+                        or (value - operand.bias) % operand.scale != 0
+                    ):
+                        rejections.append(
+                            f"{ins['name']}: operand {letter}={value} outside range {lo}..{hi}"
+                        )
+                        break
+                arguments[letter] = value
+            else:
                 try:
-                    value = source.expression(argument, without_labels=True)
+                    _parse_expression(argument, source, source.dialect, conditional=False)
                 except AssemblyError as error:
                     rejections.append(f"{ins['name']}: {error}")
                     break
-            else:
-                continue
-            if operand.fixed is not None and value != operand.fixed:
-                rejections.append(
-                    f"{ins['name']}: operand {letter}={value} must equal {operand.fixed}"
-                )
-                break
-            if operand.range is not None:
-                lo, hi = operand.range
-                if not lo <= value <= hi or (value - operand.bias) % operand.scale != 0:
-                    rejections.append(
-                        f"{ins['name']}: operand {letter}={value} outside range {lo}..{hi}"
-                    )
-                    break
-            arguments[letter] = value
         else:
-            real_matches.append((ins, arguments))
-    deduped_real = _dedup_instruction_matches(real_matches)
+            stage1_real.append((ins, arguments))
+    deduped_real = _dedup_instruction_matches(stage1_real, ignore_fixed=False)
 
     pseudo_matches = []
     for pseudo, pattern, names in cand_pseudos:
@@ -531,33 +626,66 @@ def _expand_statement(text, template_index, pseudo_index, source, depth=0):
                     )
                     break
                 value = names[field][key]
-            elif operand.range is not None or operand.fixed is not None:
+                if operand.fixed is not None and value != operand.fixed:
+                    rejections.append(
+                        f"pseudo {pseudo['syntax']!r}: operand {field}={value} must equal {operand.fixed}"
+                    )
+                    break
+                if operand.range is not None:
+                    lo, hi = operand.range
+                    if not lo <= value <= hi:
+                        rejections.append(
+                            f"pseudo {pseudo['syntax']!r}: operand {field}={value} outside range {lo}..{hi}"
+                        )
+                        break
+                arguments[field] = argument.strip()
+            elif (
+                operand.range is not None
+                or operand.fixed is not None
+                or operand.ignored
+            ):
                 try:
-                    value = source.expression(argument, without_labels=True)
+                    _parse_expression(argument, source, source.dialect, conditional=False)
                 except AssemblyError as error:
                     rejections.append(f"pseudo {pseudo['syntax']!r}: {error}")
                     break
+                arguments[field] = argument.strip()
             else:
                 arguments[field] = argument.strip()
-                continue
-            if operand.fixed is not None and value != operand.fixed:
-                rejections.append(
-                    f"pseudo {pseudo['syntax']!r}: operand {field}={value} must equal {operand.fixed}"
-                )
-                break
-            if operand.range is not None:
-                lo, hi = operand.range
-                if not lo <= value <= hi:
-                    rejections.append(
-                        f"pseudo {pseudo['syntax']!r}: operand {field}={value} outside range {lo}..{hi}"
-                    )
-                    break
-            arguments[field] = argument.strip()
         else:
             for field in pseudo["placeholders"]:
                 if isinstance(arguments[field], str):
                     arguments[field] = arguments[field].strip()
             pseudo_matches.append((pseudo, arguments))
+
+    if len(deduped_real) + len(pseudo_matches) > 1:
+        if (
+            not pseudo_matches
+            and len({ins["name"] for ins, _ in deduped_real}) == 1
+        ):
+            deduped_real = _dedup_instruction_matches(
+                _filter_real_candidates(
+                    deduped_real, source, rejections, check_range=False
+                ),
+                ignore_fixed=True,
+            )
+            if len(deduped_real) > 1:
+                deduped_real = _dedup_instruction_matches(
+                    _filter_real_candidates(
+                        deduped_real, source, rejections, check_range=True
+                    ),
+                    ignore_fixed=True,
+                )
+        else:
+            deduped_real = _dedup_instruction_matches(
+                _filter_real_candidates(
+                    deduped_real, source, rejections, check_range=True
+                ),
+                ignore_fixed=True,
+            )
+            pseudo_matches = _filter_pseudo_candidates(
+                pseudo_matches, source, rejections
+            )
 
     if deduped_real and pseudo_matches:
         source.fail(
@@ -583,12 +711,16 @@ def _expand_statement(text, template_index, pseudo_index, source, depth=0):
             for _, used, _, _ in _string.Formatter().parse(tmpl)
             if used is not None
         }
-        extra_exprs = [
-            args[field]
+        extra_checks = [
+            (args[field], operand, field)
             for field, operand in pseudo.get("operands", {}).items()
-            if operand.ignored
-            and field not in used_fields
+            if operand.names is None
             and isinstance(args[field], str)
+            and (
+                operand.range is not None
+                or operand.fixed is not None
+                or (operand.ignored and field not in used_fields)
+            )
         ]
         expanded = []
         for tmpl in pseudo["compiled_expansion"]:
@@ -597,8 +729,8 @@ def _expand_statement(text, template_index, pseudo_index, source, depth=0):
                 sub_text, template_index, pseudo_index, source, depth=depth + 1
             )
             expanded.extend(sub_stmts)
-            extra_exprs.extend(sub_extra)
-        return expanded, extra_exprs
+            extra_checks.extend(sub_extra)
+        return expanded, extra_checks
     reasons = f"; {'; '.join(rejections)}" if rejections else ""
     source.fail(
         f"instruction {text!r}: expected one syntax match, found 0{reasons}"
@@ -628,6 +760,10 @@ def _encode(ins, arguments, addr, size, source, *, stmt_addr=None):
             if not 0 <= value < size:
                 source.fail(f"target {value} outside program range 0..{size - 1}")
             value -= addr + (ins["length"] if op.relative == "next_pc" else 0)
+        if op.range is not None:
+            lo, hi = op.range
+            if not lo <= value <= hi or (value - op.bias) % op.scale != 0:
+                source.fail(f"operand {letter}={value} outside range {lo}..{hi}")
         if (value - op.bias) % op.scale != 0:
             source.fail(
                 f"operand {letter}={value} does not align to scale={op.scale}, bias={op.bias}"
@@ -879,6 +1015,8 @@ class Assembly:
         defines: dict[str, int] | None = None,
         endian: str | None = None,
         case_sensitive_names: bool | None = None,
+        undefined_if_as_zero: bool | None = None,
+        external_symbols: dict[str, int] | None = None,
     ):
         self._assemble(
             mcu,
@@ -889,6 +1027,8 @@ class Assembly:
             endian,
             case_sensitive_names,
             None,
+            undefined_if_as_zero=undefined_if_as_zero,
+            external_symbols=external_symbols,
         )
 
     def _assemble(
@@ -901,6 +1041,9 @@ class Assembly:
         endian,
         case_sensitive_names,
         replay,
+        *,
+        undefined_if_as_zero=None,
+        external_symbols=None,
     ):
         if not isinstance(mcu, MCU):
             raise AssemblyError(f"mcu={mcu!r}: expected MCU")
@@ -922,6 +1065,8 @@ class Assembly:
             endian = dialect.endian
         if case_sensitive_names is None:
             case_sensitive_names = dialect.case_sensitive_names
+        if undefined_if_as_zero is None:
+            undefined_if_as_zero = dialect.undefined_if_as_zero
         if endian not in (None, "little", "big"):
             _Source(filename, True, dialect).fail(
                 f"endian={endian!r}: expected None, 'little' or 'big'"
@@ -929,6 +1074,10 @@ class Assembly:
         if type(case_sensitive_names) is not bool:
             _Source(filename, True, dialect).fail(
                 f"case_sensitive_names={case_sensitive_names!r}: expected bool"
+            )
+        if type(undefined_if_as_zero) is not bool:
+            _Source(filename, True, dialect).fail(
+                f"undefined_if_as_zero={undefined_if_as_zero!r}: expected bool"
             )
         context = _Source(filename, case_sensitive_names, dialect)
         defines = {} if defines is None else defines
@@ -953,22 +1102,54 @@ class Assembly:
             self._defines[name] = value
             context.constants[key] = value
             context.const_names.add(key)
+        external_symbols = {} if external_symbols is None else external_symbols
+        if not isinstance(external_symbols, dict):
+            context.fail(
+                f"external_symbols={external_symbols!r}: expected dict[str, int]"
+            )
+        self._external_symbols = {}
+        for name, value in external_symbols.items():
+            if (
+                not isinstance(name, str)
+                or _re.fullmatch(_IDENTIFIER, name) is None
+                or type(value) is not int
+            ):
+                context.fail(
+                    f"external_symbols entry {name!r}={value!r}: expected an identifier and an integer"
+                )
+            _check_symbol_name(name, context)
+            key = context.name_key(name)
+            if key in context.external_symbols:
+                context.fail(f"duplicate external symbol {name!r}")
+            self._external_symbols[name] = value
+            context.external_symbols[key] = value
         expanded = _Preprocessor(
             filename,
             source,
             include_paths,
             self._defines,
-            _Source(filename, case_sensitive_names, dialect),
+            _Source(
+                filename,
+                case_sensitive_names,
+                dialect,
+                undefined_if_as_zero=undefined_if_as_zero,
+            ),
             replay,
             dialect,
         ).expansion
         self._sources = expanded.sources
         self._includes = expanded.includes
+        self._undefined_if_as_zero = undefined_if_as_zero
+        self._store_undefined_if_as_zero = (
+            undefined_if_as_zero or undefined_if_as_zero != dialect.undefined_if_as_zero
+        )
         self._format = (
             "isasim-assembly-2"
             if (
                 expanded.used
                 or self._defines
+                or self._external_symbols
+                or self._store_undefined_if_as_zero
                 or endian is not None
                 or not case_sensitive_names
                 or case_sensitive_names != dialect.case_sensitive_names
@@ -976,24 +1157,41 @@ class Assembly:
             )
             else "isasim-assembly-1"
         )
-        template_index = _index_templates(
-            (
-                _leading_mnemonic(syn),
-                (ins, _template(syn, ins, context), _operand_names(ins, context)),
-            )
-            for ins in mcu._instructions
-            for syn in ins["syntaxes"]
+        vkey = getattr(mcu, "_validated_key", None) if mcu._validated else None
+        cache_key = (vkey, case_sensitive_names) if vkey is not None else None
+        asm_cache = getattr(mcu, "_asm_template_cache", None)
+        cached = (
+            asm_cache.get(cache_key)
+            if cache_key is not None and isinstance(asm_cache, dict)
+            else None
         )
-        pseudo_index = _index_templates(
-            (
-                _leading_mnemonic(pseudo["syntax"]),
-                (pseudo, _pseudo_template(pseudo, context), _operand_names(pseudo, context)),
+        if cached is not None:
+            template_index, pseudo_index, isa_hash = cached
+        else:
+            template_index = _index_templates(
+                (
+                    _leading_mnemonic(syn),
+                    (ins, _template(syn, ins, context), _operand_names(ins, context)),
+                )
+                for ins in mcu._instructions
+                for syn in ins["syntaxes"]
             )
-            for pseudo in mcu._pseudos
-        )
+            pseudo_index = _index_templates(
+                (
+                    _leading_mnemonic(pseudo["syntax"]),
+                    (pseudo, _pseudo_template(pseudo, context), _operand_names(pseudo, context)),
+                )
+                for pseudo in mcu._pseudos
+            )
+            isa_hash = _isa_hash(mcu)
+            if cache_key is not None:
+                if not isinstance(asm_cache, dict) or len(asm_cache) >= 8:
+                    asm_cache = {}
+                    mcu._asm_template_cache = asm_cache
+                asm_cache[cache_key] = (template_index, pseudo_index, isa_hash)
         self._source, self._filename = source, filename
         self._endian, self._case_sensitive_names = endian, case_sensitive_names
-        self._isa_hash = _isa_hash(mcu)
+        self._isa_hash = isa_hash
         self._cell_bits = mcu._spaces[mcu._program]["cell_bits"]
         size = mcu._spaces[mcu._program]["size"]
         statements, definitions = [], define_keys
@@ -1032,6 +1230,8 @@ class Assembly:
             elif text:
                 statements.append((line, "text", text))
         addr, output = 0, []
+        noop_directives = frozenset(dialect.noop_directives)
+        context.in_pass1 = True
         for line, kind, text in statements:
             context.locate(expanded.lines[line])
             context.current_addr = addr
@@ -1049,6 +1249,14 @@ class Assembly:
                 continue
             pieces = text.split(None, 1)
             head = pieces[0].lower() if pieces else ""
+            if text.startswith(".") and head[1:] in noop_directives:
+                continue
+            if (
+                not text.startswith(".")
+                and dialect.allow_dotless_directives
+                and head in noop_directives
+            ):
+                continue
             if text.startswith(".") or (
                 dialect.allow_dotless_directives
                 and head in _DOTLESS_LAYOUT_DIRECTIVES
@@ -1105,6 +1313,8 @@ class Assembly:
                     )
                 )
         # Validate even unused constants, using their declaration's diagnostics.
+        context.in_pass1 = False
+        context.values.clear()
         final_set_values = dict(context.set_values)
         context.set_values = {}
         self._constants = {}
@@ -1136,8 +1346,19 @@ class Assembly:
                     self._entries.append((stmt_addr, cells, context.line, False))
                     self._entry_files.append(context.filename)
             else:
-                for expr in extra_exprs:
-                    context.expression(expr)
+                for expr, op, field_name in extra_exprs:
+                    value = context.expression(expr)
+                    if op is not None:
+                        if op.fixed is not None and value != op.fixed:
+                            context.fail(
+                                f"operand {field_name}={value} must equal {op.fixed}"
+                            )
+                        if op.range is not None:
+                            lo, hi = op.range
+                            if not lo <= value <= hi:
+                                context.fail(
+                                    f"operand {field_name}={value} outside range {lo}..{hi}"
+                                )
                 combined_cells: list[int] = []
                 for sub_addr, statement, arguments in payload:
                     cells = _encode(
@@ -1390,6 +1611,8 @@ class Assembly:
             self._endian,
             self._case_sensitive_names,
             (self._sources, self._includes),
+            undefined_if_as_zero=self._undefined_if_as_zero,
+            external_symbols=self._external_symbols,
         )
         return image
 
@@ -1442,17 +1665,22 @@ class Assembly:
         }
 
         if self._format == "isasim-assembly-2":
+            options = {
+                "endian": self._endian,
+                "case_sensitive_names": self._case_sensitive_names,
+                "defines": self._defines,
+            }
+            if self._store_undefined_if_as_zero:
+                options["undefined_if_as_zero"] = self._undefined_if_as_zero
+            if self._external_symbols:
+                options["external_symbols"] = self._external_symbols
             payload.update(
                 sources=self._sources,
                 main=self._filename,
                 sources_sha256={
                     key: _digest(value) for key, value in self._sources.items()
                 },
-                options={
-                    "endian": self._endian,
-                    "case_sensitive_names": self._case_sensitive_names,
-                    "defines": self._defines,
-                },
+                options=options,
                 includes=self._includes,
                 constants=self._constants,
             )
@@ -1595,14 +1823,29 @@ class Assembly:
         sources, options, includes = (
             data.get(key) for key in ("sources", "options", "includes")
         )
+        required_option_keys = {"endian", "case_sensitive_names", "defines"}
+        allowed_option_keys = required_option_keys | {
+            "undefined_if_as_zero",
+            "external_symbols",
+        }
         if (
             not isinstance(sources, dict)
             or any(not isinstance(text, str) for text in sources.values())
             or not isinstance(options, dict)
-            or options.keys() != {"endian", "case_sensitive_names", "defines"}
+            or not (required_option_keys <= options.keys() <= allowed_option_keys)
             or not isinstance(includes, list)
         ):
             raise AssemblyError("invalid sources, options or include bindings")
+        if (
+            "undefined_if_as_zero" in options
+            and type(options["undefined_if_as_zero"]) is not bool
+        ):
+            raise AssemblyError("invalid options.undefined_if_as_zero")
+        if (
+            "external_symbols" in options
+            and not isinstance(options["external_symbols"], dict)
+        ):
+            raise AssemblyError("invalid options.external_symbols")
         if data.get("main") != filename or sources.get(filename) != source:
             raise AssemblyError("main, filename and source disagree")
         expected_hashes = {key: _digest(text) for key, text in sources.items()}
@@ -1618,6 +1861,8 @@ class Assembly:
             options["endian"],
             options["case_sensitive_names"],
             (sources, includes),
+            undefined_if_as_zero=options.get("undefined_if_as_zero"),
+            external_symbols=options.get("external_symbols"),
         )
         return image
 
@@ -1642,6 +1887,8 @@ def assemble(
     defines: dict[str, int] | None = None,
     endian: str | None = None,
     case_sensitive_names: bool | None = None,
+    undefined_if_as_zero: bool | None = None,
+    external_symbols: dict[str, int] | None = None,
 ) -> Assembly:
     """Assemble source without executing instruction semantics."""
     return Assembly(
@@ -1652,6 +1899,8 @@ def assemble(
         defines=defines,
         endian=endian,
         case_sensitive_names=case_sensitive_names,
+        undefined_if_as_zero=undefined_if_as_zero,
+        external_symbols=external_symbols,
     )
 
 

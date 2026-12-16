@@ -4,11 +4,12 @@ from itertools import combinations, product
 from types import MappingProxyType
 
 from .errors import AllocationError, UnsupportedError
-from .expand import MInstr, _expand_branch, _move, _parallel, expand
+from .expand import MInstr, _expand_br_dec, _expand_branch, _parallel, expand
 from .frames import _Builder, _active
 from .ir import Imm, VReg, _ir_defs_uses
 from .liveness import _analyze, _compatible
-from .target import M, MemLoc, RegLoc, SlotLoc, _width, units
+from .machine import _ret_locs
+from .target import M, MemLoc, R, RegLoc, SlotLoc, _width, units
 from .saves import _save_plans
 from .park import _ParkPlan
 
@@ -109,8 +110,26 @@ class _Allocator:
             ret_form = _Builder(self.function, self.ctx, assignments, self.interfaces)._return_form()
             lower = (ret_form.bytes, 1, 0)
         elif op == "br":
-            cmps, branches = self.ctx.forms.get(("cmp", width), ()), self.ctx.forms.get(("br", 0), ())
-            lower = (min((f.bytes for f in cmps), default=0) + min((f.bytes for f in branches), default=0), 2, 0)
+            cond = instruction.meta["cond"]
+            if cond in ("bit0", "bit1"):
+                bit_forms = self.ctx.forms.get(("br_bit", width), ())
+                lower = (min((f.bytes for f in bit_forms), default=0), 1, 0)
+            else:
+                cmps, branches = self.ctx.forms.get(("cmp", width), ()), self.ctx.forms.get(("br", 0), ())
+                fused = self.ctx.forms.get(("br_cmp", width), ())
+                cmp_bytes = min((f.bytes for f in cmps), default=0) + min((f.bytes for f in branches), default=0)
+                if fused:
+                    min_b = min([*(f.bytes for f in fused), *((cmp_bytes,) if cmps and branches else ())])
+                    lower = (min_b, 1, 0)
+                else:
+                    lower = (cmp_bytes, 2, 0)
+        elif op == "br_dec":
+            dec_forms = self.ctx.forms.get(("br_dec", width), ())
+            sub_forms = self.ctx.forms.get(("sub", width), ())
+            cmp_bytes = min((f.bytes for f in self.ctx.forms.get(("cmp", width), ())), default=0) + min((f.bytes for f in self.ctx.forms.get(("br", 0), ())), default=0)
+            fb_bytes = min((f.bytes for f in sub_forms), default=0) + min([*(f.bytes for f in self.ctx.forms.get(("br_cmp", width), ())), *((cmp_bytes,) if cmp_bytes else ())], default=0)
+            min_b = min([*(f.bytes for f in dec_forms), *((fb_bytes,) if sub_forms and fb_bytes else ())], default=0)
+            lower = (min_b, 1, 0)
         else:
             selected = ("ld" if op == "load" else "st" if op == "store" else op)
             if op in ("load", "store") and isinstance(instruction.args[0], VReg):
@@ -149,7 +168,8 @@ class _Allocator:
                     sequence = _parallel(self.ctx, pairs, set())
                 elif op == "call":
                     builder = _Builder(self.function, self.ctx, local, self.interfaces)
-                    builder._relaxed_dst=instruction.dst is not None and instruction.dst not in assignments
+                    outs = (instruction.dst,) if instruction.dst is not None else instruction.meta.get("outs", ())
+                    builder._relaxed_dst = bool(outs) and any(v not in assignments for v in outs)
                     builder.points = {**self.points, (bid, index): self.points[bid, index] & assignments.keys()}
                     sequence = builder._call(instruction, bid, index)
                 elif op == "asm":
@@ -158,10 +178,12 @@ class _Allocator:
                     sequence=builder._assembly(instruction,bid,index)
                 elif op == "ret":
                     if instruction.args:
-                        location = self.function.abi["ret"]
-                        if location is None:
+                        ret_locs = _ret_locs(self.function.abi)
+                        if not ret_locs or len(ret_locs) != len(instruction.args):
                             raise UnsupportedError(f"{self.function.name}: ABI has no return location for width {self.function.ret_width}")
-                        sequence = _move(self.ctx, position(instruction.args[0]), RegLoc(location) if isinstance(location, str) else location, self.function.ret_width, set(), set())
+                        pairs = [(position(arg), RegLoc(loc) if isinstance(loc, str) else loc, arg.width)
+                                 for arg, loc in zip(instruction.args, ret_locs)]
+                        sequence = _parallel(self.ctx, pairs, set())
                     else:
                         sequence = []
                     if sequence is not None:
@@ -172,6 +194,11 @@ class _Allocator:
                     self.ctx._branch_targets = instruction.meta["true"], instruction.meta["false"]
                     result = _expand_branch(self.ctx, instruction.meta["cond"], *instruction.args, local, busy,
                                             instruction.meta["false"], msb0_ok=instruction.meta.get("msb0_ok"))
+                    sequence = result.mir if result else None
+                elif op == "br_dec":
+                    self.ctx._branch_targets = instruction.meta["true"], instruction.meta["false"]
+                    result = _expand_br_dec(self.ctx, instruction.meta["cond"], instruction.dst, instruction.args[0],
+                                            local, busy, instruction.meta["false"])
                     sequence = result.mir if result else None
                 else:
                     result = expand(self.ctx, instruction, local, busy)
@@ -217,22 +244,31 @@ class _Allocator:
             for key, count in used.items():
                 slots[key] = max(slots.get(key, 0), count)
         # R2 charges occupation of a preserved register once, including read-only use.
-        pushed=()
-        for name in self.function.abi.get("preserves", ()):
-            if any(units(self.ctx.target, name) & self.ctx._units(loc) for loc in assignments.values()):
-                width = _width(self.ctx.target, name)
-                slot = SlotLoc("preserve", self.ctx.reg_order[name], 0, width // self.ctx.target.cell_bits)
-                destination=units(self.ctx.target,self.function.abi["ret"]) if self.function.abi["ret"] is not None else frozenset()
-                options=_save_plans(self.ctx,RegLoc(name),slot,width,set(),destination,destination,pushed)
-                if not options:
-                    return None
-                save,restore,group,_=options[0]
-                total[0] += sum(m.bytes for m in (*save, *restore))
-                total[1] += len(save) + len(restore)
-                if group is None:
-                    slots[slot.kind, slot.key] = slot.n
-                elif group not in pushed:
-                    pushed=(*pushed,group)
+        pushed = ()
+        abi_inputs = set().union(*(units(self.ctx.target, loc) for loc in self.function.abi["args"] if loc is not None))
+        pushable = {name for form in self.ctx.target.forms if form.op == "push"
+                    for operand in form.operands if isinstance(operand, R) for name in self.ctx.classes[operand.cls]}
+        preserves = sorted(self.function.abi.get("preserves", ()), key=lambda r: (0 if r in pushable else 1, self.ctx.reg_order[r]))
+        ret_locs = _ret_locs(self.function.abi)
+        destination = frozenset().union(*(units(self.ctx.target, loc) for loc in ret_locs)) if ret_locs else frozenset()
+        all_preserve_units = set().union(*(units(self.ctx.target, r) for r in preserves))
+        prologue_scratch = frozenset().union(*(units(self.ctx.target, r) for r in pushable)) - all_preserve_units - abi_inputs
+        active_preserves = [name for name in preserves if any(units(self.ctx.target, name) & self.ctx._units(loc) for loc in assignments.values())]
+        for pos, name in enumerate(active_preserves):
+            width = _width(self.ctx.target, name)
+            slot = SlotLoc("preserve", self.ctx.reg_order[name], 0, width // self.ctx.target.cell_bits)
+            protected = abi_inputs | set().union(*(units(self.ctx.target, other) for other in active_preserves[pos + 1:]))
+            options = _save_plans(self.ctx, RegLoc(name), slot, width, protected, destination, destination, pushed,
+                                  prologue_scratch=prologue_scratch)
+            if not options:
+                return None
+            save, restore, group, _ = options[0]
+            total[0] += sum(m.bytes for m in (*save, *restore))
+            total[1] += len(save) + len(restore)
+            if group is None:
+                slots[slot.kind, slot.key] = slot.n
+            elif isinstance(group, str) and group not in pushed:
+                pushed = (*pushed, group)
         return *total, sum(slots.values())
 
     def _total(self, assignments):

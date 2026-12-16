@@ -132,8 +132,10 @@ image = assemble(
     defines=None,
     endian=None,
     case_sensitive_names=None,
+    undefined_if_as_zero=None,
+    external_symbols=None,
 )
-image = Assembly(mcu, source, *, filename="<string>", include_paths=(), defines=None, endian=None, case_sensitive_names=None)
+image = Assembly(mcu, source, *, filename="<string>", include_paths=(), defines=None, endian=None, case_sensitive_names=None, undefined_if_as_zero=None, external_symbols=None)
 image = Assembly.from_external(mcu, *, cells, sources, main_key, records=(), symbols=None, constants=None, case_sensitive_names=None)
 image = Assembly.load(mcu, path)
 ```

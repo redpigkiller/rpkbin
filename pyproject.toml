@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rpkbin"
-version = "0.5.0"
+version = "0.7.0"
 description = "General-purpose utilities for IC design and verification workflows (MapBV, TablePack, JobCore, Flow, Wave, Calc, ISA simulation, mcucc)."
 readme = "README.md"
 authors = [
@@ -67,9 +67,55 @@ include = ["rpkbin*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+timeout = 120
 
 [tool.ruff]
 target-version = "py311"
+force-exclude = true
+
+[tool.ruff.lint]
+select = [
+    "E4", "E7", "E9", "F",  # Core syntax and undefined/unused name checks
+    "NPY",                  # NumPy 2.x safety and SPEC 7 random generator hygiene
+    "BLE",                  # Disallow blind except Exception / BaseException
+    "TRY",                  # Exception handling hygiene
+    "S110", "S112",         # Disallow silent try-except-pass / try-except-continue
+    "PGH003", "PGH004",     # Disallow blanket # type: ignore and # noqa
+    "RUF100",               # Disallow unused # noqa directives
+    "ERA",                  # Disallow commented-out dead code
+    "C901",                 # McCabe cyclomatic complexity ceiling
+    "SIM",                  # Simplify redundant control flow and resource handling
+]
+ignore = [
+    "TRY003",               # Allow descriptive exception messages without boilerplate subclasses
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
 "rpkbin/mcucc/target.py" = ["E742"]
+"rpkbin/app/calc/ui/**/*.py" = ["C901", "SIM102"]
+"tests/**/*.py" = ["BLE001", "C901", "ERA001", "SIM117", "TRY"]
+"scripts/**/*.py" = ["E402", "C901", "SIM117"]
+
+[tool.basedpyright]
+pythonVersion = "3.11"
+pythonPlatform = "All"
+typeCheckingMode = "standard"
+include = ["rpkbin", "tools"]
+exclude = [
+    "**/__pycache__",
+    ".venv",
+    ".artifacts",
+    "build",
+    "dist",
+    "graphify-out",
+    "playground",
+    "reference",
+]
+baselineFile = ".basedpyright/baseline.json"
+enableTypeIgnoreComments = false
+reportIgnoreCommentWithoutRule = "error"
+reportExplicitAny = "error"
+allowedUntypedLibraries = ["qtconsole", "apytypes"]

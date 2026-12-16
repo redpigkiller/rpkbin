@@ -11,6 +11,7 @@ from .config import CompileConfig
 from .diff import _function_names,_module,_validate_window,run_differential
 from .errors import ConfigError,McuccError,SourceError,UnsupportedError
 from .formcheck import _check_forms
+from .synth import probe_flags, superopt, synth
 from .target import _ARGS,load_target_file
 
 
@@ -40,8 +41,12 @@ def _parser(prog="python -m rpkbin.mcucc"):
         command.add_argument("--park-depth", type=int, default=0)
         command.add_argument("--park-policy", choices=("smallest", "stack_first", "slot_first"),
                              default="smallest")
+        command.add_argument("--pool-overlay", action="store_true")
+        command.add_argument("--split-live-ranges", action="store_true")
+        command.add_argument("--disable-form", action="append", default=[], dest="disabled_forms")
         if name=="compile":
             command.add_argument("--no-comments",action="store_true")
+            command.add_argument("--source-lines", action="store_true")
             command.add_argument("-o", "--output", dest="output")
             command.add_argument("--report",action="store_true")
         else:
@@ -53,6 +58,22 @@ def _parser(prog="python -m rpkbin.mcucc"):
     command=commands.add_parser("check-forms")
     command.add_argument("target")
     command.add_argument("--seeds",type=int,default=1)
+    command = commands.add_parser("probe-flags")
+    command.add_argument("target")
+    command.add_argument("--form", action="append", dest="forms")
+    command.add_argument("--seeds", type=int, default=1)
+    command = commands.add_parser("superopt")
+    command.add_argument("target")
+    command.add_argument("--width", type=int, required=True, choices=(8, 16))
+    command.add_argument("--in-regs", required=True)
+    command.add_argument("--out-reg", required=True)
+    command.add_argument("--expr", required=True)
+    command.add_argument("--max-len", type=int, default=2)
+    command.add_argument("--seeds", type=int, default=1)
+    command = commands.add_parser("synth")
+    command.add_argument("target")
+    command.add_argument("--max-len", type=int, default=2)
+    command.add_argument("--seeds", type=int, default=1)
     return parser
 
 
@@ -114,9 +135,67 @@ def _run(args):
         if not failures:
             print("verified: forms")
         return int(bool(failures))
+    if args.command == "probe-flags":
+        if binding is None:
+            print("unverified: no SIM")
+            return 0
+        out = probe_flags(target, binding, form_ids=args.forms, seeds=tuple(range(args.seeds)))
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return 0
+    if args.command == "superopt":
+        if binding is None:
+            print("unverified: no SIM")
+            return 0
+        import ast as _ast
+        in_regs = tuple(s.strip() for s in args.in_regs.split(",") if s.strip())
+        tree = _ast.parse(args.expr, mode="eval").body
+        def _eval_ast(node, env):
+            if isinstance(node, _ast.Constant) and type(node.value) is int:
+                return node.value
+            if isinstance(node, _ast.Name) and node.id in env:
+                return env[node.id]
+            if isinstance(node, _ast.UnaryOp) and isinstance(node.op, _ast.Invert):
+                return ~_eval_ast(node.operand, env)
+            if isinstance(node, _ast.UnaryOp) and isinstance(node.op, _ast.USub):
+                return -_eval_ast(node.operand, env)
+            if isinstance(node, _ast.BinOp):
+                lv, rv = _eval_ast(node.left, env), _eval_ast(node.right, env)
+                if isinstance(node.op, _ast.Add):
+                    return lv + rv
+                if isinstance(node.op, _ast.Sub):
+                    return lv - rv
+                if isinstance(node.op, _ast.Mult):
+                    return lv * rv
+                if isinstance(node.op, _ast.BitAnd):
+                    return lv & rv
+                if isinstance(node.op, _ast.BitOr):
+                    return lv | rv
+                if isinstance(node.op, _ast.BitXor):
+                    return lv ^ rv
+                if isinstance(node.op, _ast.LShift):
+                    return lv << rv
+                if isinstance(node.op, _ast.RShift):
+                    return lv >> rv
+            raise ConfigError(f"unsupported superopt expression node: {type(node).__name__}")
+        spec = lambda *vals: _eval_ast(tree, dict(zip(in_regs, vals)))
+        res = superopt(target, binding, spec_fn=spec, width=args.width, in_regs=in_regs,
+                       out_reg=args.out_reg, max_len=args.max_len, seeds=tuple(range(args.seeds)))
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    if args.command == "synth":
+        if binding is None:
+            print("unverified: no SIM")
+            return 0
+        discovered = synth(target, binding, max_len=args.max_len, seeds=tuple(range(args.seeds)))
+        print(json.dumps([{"id": r.id, "pattern": r.pattern, "replacement": r.replacement, "dead_flags": r.dead_flags} for r in discovered], indent=2, ensure_ascii=False))
+        return 0
     config = CompileConfig(_intervals(args.spill_pool, "spill pool"),
                            not getattr(args, "no_comments", False), park_depth=args.park_depth,
-                           park_policy=args.park_policy)
+                           park_policy=args.park_policy,
+                           source_lines=getattr(args, "source_lines", False),
+                           pool_overlay=args.pool_overlay,
+                           split_live_ranges=args.split_live_ranges,
+                           disabled_forms=tuple(args.disabled_forms))
     if args.command=="compile":
         result=compile_file(args.source,target,config)
         if args.output is not None:

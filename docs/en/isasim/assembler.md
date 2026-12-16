@@ -31,6 +31,8 @@ dialect = AssemblerDialect(
     source_encodings=("utf-8-sig",),
     endian=None,
     case_sensitive_names=True,
+    noop_directives=(),
+    undefined_if_as_zero=False,
 )
 image = assemble(
     mcu,
@@ -41,6 +43,8 @@ image = assemble(
     defines=None,
     endian=None,
     case_sensitive_names=None,
+    undefined_if_as_zero=None,
+    external_symbols=None,
 )
 image = Assembly.load(mcu, path)
 image = Assembly.from_external(
@@ -86,7 +90,7 @@ Operand(signed: bool = False, relative: str | None = None, names: Mapping[str, i
 | `signed` | `bool` | `False` | Encodes field values in two's complement instead of unsigned raw integers. |
 | `relative` | `str \| None` | `None` | Set `"pc"` or `"next_pc"` to take an absolute target cell address in assembly and encode the signed displacement from that base without PC wrap-around. |
 | `names` | `Mapping[str, int] \| None` | `None` | Maps non-empty tokens (without whitespace or commas, e.g. `r0.3`) to integers fitting the scaled/biased field domain; many-to-one aliases are allowed and disassembly emits the first declared name. |
-| `range` | `tuple[int, int] \| None` | `None` | Inclusive `(lo, hi)` logical filter checked during layout (cannot depend on labels). |
+| `range` | `tuple[int, int] \| None` | `None` | Inclusive `(lo, hi)` logical filter. Deferred to Pass 2 (allowing labels) when syntax matching leaves a single instruction/pseudo candidate; evaluated during Pass 1 layout when multiple candidates require disambiguation. |
 | `scale` | `int` | `1` | Positive integer step (`>= 1`). Encodes `(value - bias) // scale` (requiring `(value - bias) % scale == 0`) and disassembles as `raw * scale + bias`. Applied after `relative` displacement when combined. |
 | `bias` | `int` | `0` | Integer offset paired with `scale`. |
 | `fixed` | `int \| None` | `None` | Zero-width operand (must not name a pattern letter): validates expression equals this integer constant and emits 0 pattern bits. |
@@ -113,6 +117,8 @@ Every pattern field placeholder must appear once in each `syntax` entry, and eve
 | `source_encodings` | `("utf-8-sig",)` | Ordered codec fallback list used when reading `.asm` and `.include` files (e.g. `("utf-8-sig", "cp950")`). |
 | `endian` | `None` | MCU default byte order (`"little"` / `"big"`) when `endian=None` is passed to `assemble()` / CLI / GUI. |
 | `case_sensitive_names` | `True` | MCU default name case sensitivity when `case_sensitive_names=None` is passed to `assemble()` / `Assembly.from_external()` / CLI / GUI. |
+| `noop_directives` | `()` | Allowlist of directive names (normalized to lowercase dotless identifiers; cannot shadow built-in directives) skipped as no-ops while preserving original line numbers and `.include` handling (honors `allow_dotless_directives`; unlisted unknown directives still fail closed). |
+| `undefined_if_as_zero` | `False` | When `True`, treat undefined names as `0` strictly inside `.if` / `.elif` / `.elsif` / `.elseif` expressions (`.ifdef` / `.ifndef` / `defined(...)`, operands, data directives, `.org`, and `EQU`/`.set` remain fail-closed). Overridable per call via `assemble(..., undefined_if_as_zero=...)`. |
 
 ## Source Syntax
 
@@ -224,7 +230,7 @@ halted 2
 | `Assembly.from_external(mcu, *, cells, sources, main_key, records=(), symbols=None, constants=None, case_sensitive_names=True)` | `Assembly` | Builds a validated `"isasim-external-1"` `Assembly` from external cells, sources, and `SourceRecord` entries. |
 | `Assembly.load(mcu, path)` | `Assembly` | Validates format, SHA-256 digests, ISA hash, and rebuilt payload. |
 
-Programs with no preprocessing directives and default `defines`, `endian`, and `case_sensitive_names=True` emit `"isasim-assembly-1"`. Any preprocessing directive, non-empty `defines`, explicit `endian`, or `case_sensitive_names=False` emits `"isasim-assembly-2"` (storing `"sources"`, `"main"`, `"sources_sha256"`, `"options"`, `"includes"`, and `"constants"`). External toolchains construct `"isasim-external-1"` via `Assembly.from_external()` (storing `"main"`, `"sources"`, `"sources_sha256"`, `"options": {"case_sensitive_names": ...}`, `"cells"`, `"symbols"`, `"constants"`, and `"lines"`), validating non-empty `cells`/`sources`, `main_key in sources`, exact `int`/`bool` types, non-overlapping `SourceRecord` entries matching `cells` and 1-based source line bounds, and unique names across `symbols` and `constants` when `case_sensitive_names=False`. `Assembly.load()` checks internal consistency and ISA fingerprint compatibility across all three formats (`load_mcu()` hashes the MCU file bytes; imported helper modules are outside that hash).
+Programs with no preprocessing directives and default `defines`, `external_symbols`, `undefined_if_as_zero=False`, `endian`, and `case_sensitive_names=True` emit `"isasim-assembly-1"`. Any preprocessing directive, non-empty `defines` or `external_symbols`, non-default `undefined_if_as_zero`, explicit `endian`, or `case_sensitive_names=False` emits `"isasim-assembly-2"` (storing `"sources"`, `"main"`, `"sources_sha256"`, `"options"`, `"includes"`, and `"constants"`). Passing `external_symbols: dict[str, int] | None` to `assemble()` injects weak fallback symbol values (always overridden by `defines` and local labels/`EQU`/`.set` without `duplicate name` errors, used as a layout fallback for unresolved/restricted local labels, excluded from preprocessor conditionals and `Assembly.symbols`/`constants`, and serialized in `options` when non-empty). External toolchains construct `"isasim-external-1"` via `Assembly.from_external()` (storing `"main"`, `"sources"`, `"sources_sha256"`, `"options": {"case_sensitive_names": ...}`, `"cells"`, `"symbols"`, `"constants"`, and `"lines"`), validating non-empty `cells`/`sources`, `main_key in sources`, exact `int`/`bool` types, non-overlapping `SourceRecord` entries matching `cells` and 1-based source line bounds, and unique names across `symbols` and `constants` when `case_sensitive_names=False`. `Assembly.load()` checks internal consistency and ISA fingerprint compatibility across all three formats (`load_mcu()` hashes the MCU file bytes; imported helper modules are outside that hash).
 
 ### Example 2: Inspect `SourceRecord` and Source Breakpoints
 

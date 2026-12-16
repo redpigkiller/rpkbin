@@ -5,7 +5,7 @@ description: Use when writing Python scripts, CLI workflows, tests, or IC verifi
 
 # `rpkbin` Toolkit Usage Guide
 
-`rpkbin` (`0.3.0`) provides modular libraries (`rpkbin.*`) and local engineering apps (`rpkbin.app.*`) targeting **Python >= 3.11** offline environments (**Linux RHEL 8.8** compatible except Desktop `rpk-calc`).
+`rpkbin` (`0.7.0`) provides modular libraries (`rpkbin.*`) and local engineering apps (`rpkbin.app.*`) targeting **Python >= 3.11** offline environments (**Linux RHEL 8.8** compatible except Desktop `rpk-calc`).
 
 ## Module Router
 
@@ -57,7 +57,7 @@ Every CLI accepts `-V` / `--version` and mirrors `python -m <module>`:
 2. **Closed inclusive slices in `mapbv`:** `bv[hi:lo]` uses MSB-first closed intervals (`bv[7:4]` = 4 bits `[7..4]`), NOT Python half-open `slice`.
 3. **`WaveWorkspace` vs `JobManager`:** Use `JobManager` for pure headless process scheduling; add `Flow` when parsing logs; use `WaveWorkspace` for multi-job Web GUI monitoring and SQLite `RunArchive`.
 4. **RHEL 8.8 NFS staging in `wave`:** Default `stage_on_network_fs=True` writes active SQLite WAL under `--temp-dir` (`RPK_WAVE_TEMP_DIR`) and atomically moves finished `.sqlite3` archives into `--archive-dir`.
-5. **Narrow `mcucc` subset:** Do not emit general Python libraries inside `@target`-compiled functions—check `lang` types (`u8`, `u16`, `mem`, `asm`, etc.) and target `borrow_msb0` / `nborrow_msb0` flag semantics in [references/mcucc.md](references/mcucc.md).
+5. **Narrow `mcucc` subset:** Do not emit general Python libraries inside compiled functions. Use only `rpkbin.mcucc.lang` types (`u8`, `u16`, `i8`, `i16`, `Ptr`, `mem`, `fn` incl. `inline=True`, `extern`, `asm`); signed `//`/`%` need target `libcalls`. Target flag semantics (`borrow_msb0`, `borrow_signed`), `CompileConfig` options (incl. `disabled_forms`) and new CLI flags are in [references/mcucc.md](references/mcucc.md).
 6. **Headless FXP evaluation:** Use `rpk-calc --eval "..."` or `rpkbin.app.calc.fxp(...)` directly from scripts without launching Qt (`calc` GUI requires desktop PySide6, exempt from RHEL headless constraints).
 
 ## Reference Docs in Repo

@@ -46,7 +46,12 @@ def _fresh(target, binding, rng):
         sim.poke(_native(binding, flag.name), rng.randrange(2))
     for space in target.spaces:
         if space.kind == "data":
-            sim.load_cells(_native(binding, space.name), {i: rng.getrandbits(target.cell_bits) for i in range(1 << space.addr_bits)})
+            if binding.data_bounds and space.name in binding.data_bounds:
+                low, high = binding.data_bounds[space.name]
+                addresses = range(low, high + 1)
+            else:
+                addresses = range(1 << space.addr_bits)
+            sim.load_cells(_native(binding, space.name), {i: rng.getrandbits(target.cell_bits) for i in addresses})
     events = []
     sim.subscribe(events.append)
     return sim, events
@@ -81,7 +86,7 @@ def _register_cases(target, form):
     return cases
 
 
-def _numeric_cases(target, form, rng):
+def _numeric_cases(target, form, rng, binding=None):
     spaces = {s.name: s for s in target.spaces}
     fields = {}
     for operand in form.operands:
@@ -107,6 +112,14 @@ def _numeric_cases(target, form, rng):
         def decode(value):
             return value - limit if signed and value >= sign else value
         boundaries = list(dict.fromkeys(map(decode, patterns)))
+        if isinstance(operand, M) and binding is not None and binding.data_bounds and operand.space in binding.data_bounds:
+            low, upper = binding.data_bounds[operand.space]
+            cap = min(upper, high)
+            if low <= cap:
+                boundaries = list(dict.fromkeys((low, cap, *(v for v in boundaries if low <= v <= cap))))
+                draws = [rng.randrange(low, cap + 1) for _ in range(min(4, cap - low + 1))]
+                fields[operand.name] = (*boundaries, *draws)
+                continue
         if allowed is not None:
             domain = tuple(dict.fromkeys(allowed))
             boundaries = list(dict.fromkeys((min(domain), max(domain), *(v for v in boundaries if v in domain))))
@@ -121,10 +134,10 @@ def _numeric_cases(target, form, rng):
     return fields
 
 
-def _sample(target, form, index, rng, fields=None, cases=None):
+def _sample(target, form, index, rng, fields=None, cases=None, binding=None):
     classes = {c.name: c.members for c in target.classes}
     if fields is None:
-        fields = _numeric_cases(target, form, rng)
+        fields = _numeric_cases(target, form, rng, binding)
     if cases is None:
         cases = _register_cases(target, form)
     values = {}
@@ -139,20 +152,20 @@ def _sample(target, form, index, rng, fields=None, cases=None):
     return values
 
 
-def _samples(target, form, rng):
-    fields = _numeric_cases(target, form, rng)
+def _samples(target, form, rng, binding=None):
+    fields = _numeric_cases(target, form, rng, binding)
     cases = _register_cases(target, form)
     count = max(12, len(cases), *(len(values) for values in fields.values()))
     for index in range(count):
-        yield _sample(target, form, index, rng, fields, cases)
+        yield _sample(target, form, index, rng, fields, cases, binding)
 
 
-def _msb0_samples(target, form, rng):
+def _msb0_samples(target, form, rng, binding=None):
     limit = 1 << (form.width - 1)
     boundaries = (0, 1, limit - 1, limit // 2)
     operands = {o.name: o for o in form.operands}
     left, right = (operands[form.bind[key]] for key in ("a", "b"))
-    numeric = _numeric_cases(target, form, rng)
+    numeric = _numeric_cases(target, form, rng, binding)
     registers = _register_cases(target, form)
 
     def values(operand):
@@ -226,11 +239,12 @@ def _snapshot(target, sim, binding):
     return {r.name: sim.read(_native(binding, r.name)) for r in (*target.regs, *target.flags)}
 
 
-def _step(sim, events):
+def _step(sim, events, steps=1):
     events.clear()
-    result = sim.step()
-    if result.exception is not None or result.stop_reason in ("fault", "python_error", "undefined_opcode", "out_of_range"):
-        raise TargetError(f"simulation step: {result.stop_reason}, {result.detail!r}")
+    for _ in range(steps):
+        result = sim.step()
+        if result.exception is not None or result.stop_reason in ("fault", "python_error", "undefined_opcode", "out_of_range"):
+            raise TargetError(f"simulation step: {result.stop_reason}, {result.detail!r}")
     return tuple(e for e in events if e.kind == "instr")
 
 
@@ -244,7 +258,7 @@ def _effects(target, binding, form, values):
     return allowed
 
 
-def _unchanged(target, sim, binding, form, values, before, events, allowed_memory=()):
+def _unchanged(target, sim, binding, form, values, before, events, allowed_memory=(), *, allow_stack=False):
     allowed = _effects(target, binding, form, values)
     after = _snapshot(target, sim, binding)
     for name, old in before.items():
@@ -253,9 +267,14 @@ def _unchanged(target, sim, binding, form, values, before, events, allowed_memor
     # The simulator's public write journal covers every changed memory cell.
     # All data cells are initialized; unchanged cells keep their initial value.
     data_names = {_native(binding, s.name) for s in target.spaces if s.kind == "data"}
+    stack_bounds = ({_native(binding, s): bounds for s, bounds in binding.stack_bounds.items()}
+                    if allow_stack and binding.stack_bounds else {})
     for event in events:
         for write in event.writes:
-            if write.kind == "mem" and write.name in data_names and (write.name, write.addr) not in allowed_memory and write.old != write.new:
+            if (write.kind == "mem" and write.name in data_names
+                    and (write.name, write.addr) not in allowed_memory
+                    and not (write.name in stack_bounds and stack_bounds[write.name][0] <= write.addr <= stack_bounds[write.name][1])
+                    and write.old != write.new):
                 return f"undeclared write to {write.name}[{write.addr}]"
     return None
 
@@ -282,12 +301,12 @@ def _check_forms(target, sim, seeds):
         rng = random.Random(seed)
         calls = {}
         for form in target.forms:
-            ordinary = _samples(target, form, rng)
+            ordinary = _samples(target, form, rng, binding)
             if form.op == "br":
                 ordinary = itertools.chain.from_iterable((values, values) for values in ordinary)
             samples = ((values, None) for values in ordinary)
             if _MSB0_FLAGS.intersection((form.flags_write or {}).values()):
-                extra = ((values, (a, b)) for values, a, b in _msb0_samples(target, form, rng))
+                extra = ((values, (a, b)) for values, a, b in _msb0_samples(target, form, rng, binding))
                 samples = itertools.chain(samples, extra)
             if form.op == "call":
                 call_operand = next(o for o in form.operands if isinstance(o, T))
@@ -305,7 +324,7 @@ def _check_forms(target, sim, seeds):
                     continue
                 machine, events = _fresh(target, binding, rng)
                 start = 0
-                if form.op in ("jmp", "br"):
+                if form.op in ("jmp", "br", "br_cmp", "br_bit", "br_dec"):
                     operand = next(o for o in form.operands if isinstance(o, T))
                     if operand.rel_bits:
                         base = form.bytes if operand.base == "end" else 0
@@ -318,6 +337,39 @@ def _check_forms(target, sim, seeds):
                     _boundary_inputs(target, machine, binding, form, values, index)
                 else:
                     _set_msb0_inputs(machine, binding, form, values, *low_pair)
+                if form.op == "br_cmp" and index % 2 == 0:
+                    operands = {o.name: o for o in form.operands}
+                    a_op = operands[form.bind["a"]]
+                    b_op = operands[form.bind["b"]]
+                    if isinstance(a_op, R) and isinstance(b_op, I):
+                        machine.poke(_native(binding, values[a_op.name]), values[b_op.name])
+                elif form.op == "br_bit":
+                    operands = {o.name: o for o in form.operands}
+                    a_op = operands[form.bind["a"]]
+                    b_op = operands[form.bind["b"]]
+                    reg_name = _native(binding, values[a_op.name])
+                    bit_idx = values[b_op.name]
+                    cur_val = machine.read(reg_name)
+                    if index % 2 == 0:
+                        machine.poke(reg_name, cur_val | (1 << bit_idx))
+                    else:
+                        machine.poke(reg_name, cur_val & ~(1 << bit_idx))
+                elif form.op == "br_dec":
+                    a_op = next(o for o in form.operands if o.name == form.bind["a"])
+                    reg_name = _native(binding, values[a_op.name])
+                    if index == 0:
+                        machine.poke(reg_name, 1)
+                    elif index == 1:
+                        machine.poke(reg_name, 0)
+                    elif index == 2:
+                        machine.poke(reg_name, 2)
+                if form.op in ("ld_ind", "st_ind") and binding.data_bounds:
+                    p_operand = next(o for o in form.operands if o.name == form.bind["a"])
+                    bounds = binding.data_bounds.get(p_operand.space)
+                    if bounds is not None:
+                        low, high = bounds
+                        reg_name = _native(binding, values[p_operand.name])
+                        machine.poke(reg_name, low + (machine.read(reg_name) % (high - low + 1)))
                 before = _snapshot(target, machine, binding)
                 a = _argument(machine, binding, form, values, "a") if "a" in form.bind else None
                 b = _argument(machine, binding, form, values, "b") if "b" in form.bind else None
@@ -330,15 +382,24 @@ def _check_forms(target, sim, seeds):
                         expected = machine.read(f"{cell[0]}[{a}]")
                     else:
                         memory = (cell,)
-                elif form.op not in ("jmp", "br", "push"):
+                elif form.op not in ("jmp", "br", "br_cmp", "br_bit", "push"):
                     expected = evaluate(form.op, form.width, a, b)
                 try:
-                    writes = _step(machine, events)
+                    writes = _step(machine, events, form.steps)
                 except TargetError as exc:
                     failed(form, "C1", seed, exc)
                     continue
-                if form.op in ("jmp", "br"):
-                    take = form.op == "jmp" or all(before[k] == v for k, v in form.flags_read.items())
+                if form.op in ("jmp", "br", "br_cmp", "br_bit", "br_dec"):
+                    if form.op == "jmp":
+                        take = True
+                    elif form.op == "br":
+                        take = all(before[k] == v for k, v in form.flags_read.items())
+                    elif form.op == "br_cmp":
+                        take = condition_holds(form.cond, a, b, form.width)
+                    elif form.op == "br_bit":
+                        take = ((a >> b) & 1) == int(form.cond == "bit1")
+                    else:
+                        take = (expected != 0) if form.cond == "nz" else (expected == 0)
                     value = values[operand.name]
                     dest = value + (start + form.bytes if operand.base == "end" else start) if operand.rel_bits else value
                     wanted = dest if take else start + form.bytes
@@ -357,7 +418,7 @@ def _check_forms(target, sim, seeds):
                     actual = machine.read(f"{memory[0][0]}[{a}]")
                     if actual != b:
                         failed(form, "C5", seed, f"expected stored value {b}, got {actual}")
-                detail = _unchanged(target, machine, binding, form, values, before, writes, memory)
+                detail = _unchanged(target, machine, binding, form, values, before, writes, memory, allow_stack=(form.op == "push"))
                 if detail:
                     failed(form, "C3", seed, detail)
                 if expected is not None:
@@ -385,9 +446,9 @@ def _fixture_encode(target, form, values, check, seed, failed):
         return None
 
 
-def _fixture_step(machine, events, form, check, seed, failed):
+def _fixture_step(machine, events, form, check, seed, failed, steps=1):
     try:
-        return _step(machine, events)
+        return _step(machine, events, steps)
     except TargetError as exc:
         failed(form, check, seed, exc)
         return None
@@ -414,18 +475,18 @@ def _check_stack(target, binding, seed, rng, failed):
             _install(machine, binding, 0, (*first, *second))
             machine.poke(_native(binding, x), v1)
             s0 = _snapshot(target, machine, binding)
-            writes = _fixture_step(machine, events, push, "C8", seed, failed)
+            writes = _fixture_step(machine, events, push, "C8", seed, failed, push.steps)
             if writes is None:
                 continue
-            detail = _unchanged(target, machine, binding, push, xv, s0, writes)
+            detail = _unchanged(target, machine, binding, push, xv, s0, writes, allow_stack=True)
             if detail:
                 failed(push, "C8", seed, detail)
             machine.poke(_native(binding, x), v2)
             s2 = _snapshot(target, machine, binding)
-            writes = _fixture_step(machine, events, pop, "C8", seed, failed)
+            writes = _fixture_step(machine, events, pop, "C8", seed, failed, pop.steps)
             if writes is None:
                 continue
-            detail = _unchanged(target, machine, binding, pop, yv, s2, writes)
+            detail = _unchanged(target, machine, binding, pop, yv, s2, writes, allow_stack=True)
             if detail or machine.read(_native(binding, y)) != v1:
                 failed(pop, "C8", seed, detail or f"expected popped value {v1}")
 
@@ -449,10 +510,11 @@ def _check_calls(target, binding, seed, rng, failed, calls):
         base = call.bytes if operand.rel_bits is not None and operand.base == "end" else 0
         second = _fixture_encode(target, ret, {}, "C9", seed, failed)
         for sample, first in calls[call.id].items():
-            destination = base + sample
+            start = max(0, -sample - base) if operand.rel_bits is not None else 0
+            destination = start + base + sample
             values = {operand.name: sample}
             machine, events = _fresh(target, binding, rng)
-            _install(machine, binding, 0, first)
+            _install(machine, binding, start, first)
             if not _program_contains(machine, binding, destination):
                 out_of_space += 1
                 continue
@@ -460,10 +522,10 @@ def _check_calls(target, binding, seed, rng, failed, calls):
             if not fits:
                 ret_not_fit += 1
             before = _snapshot(target, machine, binding)
-            writes = _fixture_step(machine, events, call, "C9", seed, failed)
+            writes = _fixture_step(machine, events, call, "C9", seed, failed, call.steps)
             if writes is None:
                 continue
-            detail = _unchanged(target, machine, binding, call, values, before, writes)
+            detail = _unchanged(target, machine, binding, call, values, before, writes, allow_stack=True)
             actual = machine.read(binding.pc)
             if detail or actual != destination:
                 failed(call, "C9", seed, detail or f"expected PC {destination}, got {actual}")
@@ -472,13 +534,13 @@ def _check_calls(target, binding, seed, rng, failed, calls):
             # The callee can overlap the driver. Load it after the call has executed.
             machine.load_cells(binding.program_space, {destination + i: c for i, c in enumerate(second)})
             before = _snapshot(target, machine, binding)
-            writes = _fixture_step(machine, events, ret, "C9", seed, failed)
+            writes = _fixture_step(machine, events, ret, "C9", seed, failed, ret.steps)
             if writes is None:
                 continue
-            detail = _unchanged(target, machine, binding, ret, {}, before, writes)
-            if detail or machine.read(binding.pc) != call.bytes:
+            detail = _unchanged(target, machine, binding, ret, {}, before, writes, allow_stack=True)
+            if detail or machine.read(binding.pc) != start + call.bytes:
                 failed(ret, "C9", seed, detail or "return PC differs")
-            machine.load_cells(binding.program_space, dict(enumerate(binding.halt_cells, call.bytes)))
+            machine.load_cells(binding.program_space, dict(enumerate(binding.halt_cells, start + call.bytes)))
     return out_of_space, ret_not_fit
 
 
@@ -502,8 +564,8 @@ def _check_pairs(target, binding, seed, rng, failed):
         destination = min(high, (1 << program.addr_bits) - 1, fallthrough + 1)
         if destination == fallthrough:
             destination = low
-        samples = (_msb0_samples(target, cmp, rng) if word in _MSB0_FLAGS
-                   else ((values, None, None) for values in _samples(target, cmp, rng)))
+        samples = (_msb0_samples(target, cmp, rng, binding) if word in _MSB0_FLAGS
+                   else ((values, None, None) for values in _samples(target, cmp, rng, binding)))
         for index, (values, low_a, low_b) in enumerate(samples):
             first = _fixture_encode(target, cmp, values, "C7", seed, failed)
             second = _fixture_encode(target, branch, {operand.name: destination - base}, "C7", seed, failed)
@@ -516,9 +578,9 @@ def _check_pairs(target, binding, seed, rng, failed):
             else:
                 _set_msb0_inputs(machine, binding, cmp, values, low_a, low_b)
             a, b = (_argument(machine, binding, cmp, values, key) for key in ("a", "b"))
-            if _fixture_step(machine, events, cmp, "C7", seed, failed) is None:
+            if _fixture_step(machine, events, cmp, "C7", seed, failed, cmp.steps) is None:
                 continue
-            if _fixture_step(machine, events, branch, "C7", seed, failed) is None:
+            if _fixture_step(machine, events, branch, "C7", seed, failed, branch.steps) is None:
                 continue
             expected = destination if condition_holds(relation, a, b, cmp.width) else fallthrough
             if machine.read(binding.pc) != expected:

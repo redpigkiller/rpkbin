@@ -246,7 +246,6 @@ class _JobOutput:
             if a.stop_thread and a.stop_thread.is_alive():
                 a.stop_thread.join(timeout=self.stop_timeout + 2)
             self._finish(a)
-            # Never wait while holding _events_lock: callbacks may call Job
-            # controls, which need that same lock. Keep shutdown bounded.
+            # Ref: ADR-0001 — never wait while holding _events_lock; keep shutdown bounded
             if a.reader_cutoff is None:
                 a.sink.drain(2)

@@ -507,7 +507,7 @@ def _load_workspace(self, route, body):
             if not manager.manager._closed:
                 raise
             cleanup_error = str(exc) or type(exc).__name__
-        # RunArchive records SQLite write and commit failures without raising.
+        # Ref: ADR-0004 — RunArchive records SQLite failures non-fatally
         archive_error = manager.archive.error if manager.archive else None
         if archive_error:
             cleanup_error = archive_error["message"] if cleanup_error is None else cleanup_error
@@ -1104,8 +1104,7 @@ def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
 def make_handler(owner):
     class Handler(BaseHTTPRequestHandler):
         def setup(self) -> None:
-            # Bound every socket read/write so a stalled client cannot pin a
-            # handler thread (Slowloris) or hang rfile.read() forever.
+            # Ref: ADR-0006 — bound socket reads/writes against stalled clients (Slowloris)
             self.timeout = _SOCKET_TIMEOUT_SECONDS
             super().setup()
 
@@ -1147,8 +1146,7 @@ def make_handler(owner):
                 except ValueError:
                     remaining = 0
                 if 0 < remaining <= _MAX_POST_BYTES:
-                    # Closing with unread TCP data can reset the connection
-                    # before the client receives the denial.
+                    # Ref: ADR-0006 — drain unread POST bytes before 403 to avoid TCP RST
                     deadline = time.monotonic() + _REJECT_DRAIN_SECONDS
                     timeout = self.connection.gettimeout()
                     try:
@@ -1169,8 +1167,7 @@ def make_handler(owner):
 
         def _local_request(self) -> bool:
             host = self.headers.get("Host")
-            # SSH -L forwards remote:<port> to a different local port, so the
-            # port is not pinned to owner.port; only loopback names are valid.
+            # Ref: ADR-0006 — allow SSH -L forwarded loopback hosts without port pinning
             if not _loopback_host(host):
                 self._forbidden("Invalid local Host")
                 return False

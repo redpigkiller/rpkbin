@@ -60,7 +60,6 @@ class WorkspaceWidget(QFrame):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # Header Bar
         header = QFrame(self)
         header.setObjectName("PanelHeader")
         h_layout = FlowLayout(header, margin=0, h_spacing=4, v_spacing=4, auto_height=True)
@@ -77,7 +76,6 @@ class WorkspaceWidget(QFrame):
         self.open_array_btn.hide()
         h_layout.addWidget(self.open_array_btn)
 
-        # Column chooser icon button
         self.cols_btn = QToolButton(header)
         self.cols_btn.setIcon(make_icon("columns", self.palette.text_secondary))
         self.cols_btn.setToolTip(
@@ -86,7 +84,6 @@ class WorkspaceWidget(QFrame):
         self.cols_btn.clicked.connect(self._show_columns_menu_from_button)
         h_layout.addWidget(self.cols_btn)
 
-        # Clear workspace trash icon button
         self.clear_btn = QToolButton(header)
         self.clear_btn.setIcon(make_icon("trash", self.palette.text_secondary))
         self.clear_btn.setToolTip(
@@ -122,7 +119,6 @@ class WorkspaceWidget(QFrame):
         self.name_filter.textChanged.connect(self._apply_filter)
         self.type_filter.currentIndexChanged.connect(self._apply_filter)
 
-        # Table
         self.table = QTableWidget(self)
         self.table.setColumnCount(len(ALL_WORKSPACE_COLUMNS))
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -169,7 +165,6 @@ class WorkspaceWidget(QFrame):
         self.table_stack.addWidget(self.empty_panel)
         layout.addWidget(self.table_stack, 1)
 
-        # Keyboard shortcuts for Del and F2
         del_sc = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.table)
         del_sc.setContext(Qt.ShortcutContext.WidgetShortcut)
         del_sc.activated.connect(self._delete_selected_row)
@@ -402,8 +397,6 @@ class WorkspaceWidget(QFrame):
             self.controller.select_variable(snap.name)
             self.inspect_requested.emit(snap.name, "format" if column == "format" else "value")
 
-    # ── Header Column Chooser Menu ────────────────────────────────────────
-
     def _show_columns_menu_from_button(self) -> None:
         pos = self.cols_btn.mapToGlobal(QPoint(0, self.cols_btn.height()))
         self._exec_columns_menu(pos)
@@ -442,8 +435,6 @@ class WorkspaceWidget(QFrame):
             cols.remove(col_id)
         self.controller.set_visible_columns(cols)
         self._setup_columns()
-
-    # ── Variable Row Context Menu ─────────────────────────────────────────
 
     def _show_row_context_menu(self, pos: QPoint) -> None:
         item = self.table.itemAt(pos)

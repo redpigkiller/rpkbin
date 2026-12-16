@@ -139,7 +139,6 @@ class FormatEngine:
 
         s = text.strip()
 
-        # Q-Format: Q{iwl}.{fwl} or UQ{iwl}.{fwl} or Q{fwl}
         m = _RE_Q_FMT.match(s)
         if m:
             prefix, iwl_s, fwl_s, single_q = m.groups()
@@ -157,7 +156,6 @@ class FormatEngine:
                 )
             return FxpSpec(signed=signed, wl=wl, fwl=fwl)
 
-        # MATLAB Short: sfix10_En12, ufix10_En12, sfix10
         m = _RE_MATLAB.match(s)
         if m:
             sign_ch, wl_s, neg_flag, exp_s = m.groups()
@@ -216,7 +214,6 @@ class FormatEngine:
             except Exception:
                 return FormatEngine.canonical(spec)
 
-        # Fallback default
         return FormatEngine.canonical(spec)
 
 

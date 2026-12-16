@@ -58,7 +58,6 @@ class CalcConfig:
     # Overflow: "SAT", "WRAP"
     default_overflow: str = "SAT"
 
-    # Auto-import function packs & custom startup script
     auto_import_groups: dict[str, bool] = field(
         default_factory=lambda: dict(DEFAULT_AUTO_IMPORT_GROUPS)
     )
@@ -73,7 +72,6 @@ class CalcConfig:
     # accepted for headless callers/legacy migration, never persisted on save.
     startup_file: str = ""
 
-    # Workspace & Inspector preferences
     visible_columns: list[str] = field(
         default_factory=lambda: list(DEFAULT_VISIBLE_COLUMNS)
     )

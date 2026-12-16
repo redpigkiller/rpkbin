@@ -2,10 +2,10 @@
 
 from dataclasses import dataclass
 
-from .ir import Imm
+from .ir import Imm, Instr
 from .machine import _effects_intersect, _indirect_write
 from .opsem import _FLAG_RELATIONS, _MSB0_FLAGS
-from .target import I, M, P, R, T, MemLoc, RegLoc, SlotLoc, _seq, _width, part, units
+from .target import I, M, P, R, T, MemLoc, RegLoc, SlotLoc, _seq, _width, can_part, part, units
 
 
 @dataclass(frozen=True)
@@ -50,7 +50,7 @@ class _TargetRef:
 
 
 class _Context:
-    def __init__(self, target, pool, *, pool_private=False):
+    def __init__(self, target, pool, *, pool_private=False, _caches=None):
         self.target, self.pool = target, pool
         self.pool_private = pool_private
         self.park_depth = 0
@@ -66,8 +66,16 @@ class _Context:
         self.forms = {}
         for form in target.forms:
             self.forms.setdefault((form.op, form.width), []).append(form)
-        self._edge_cache = {}
-        self._move_cache = {}
+        if _caches is not None:
+            self._edge_cache = _caches.setdefault("edge", {})
+            self._move_cache = _caches.setdefault("move", {})
+            self._expand_cache = _caches.setdefault("expand", {})
+            self._branch_cache = _caches.setdefault("branch", {})
+        else:
+            self._edge_cache = {}
+            self._move_cache = {}
+            self._expand_cache = {}
+            self._branch_cache = {}
         self._ptemp = 0
         self._ptemp_slots = []
         self._branch_targets = (1, 2)
@@ -75,6 +83,9 @@ class _Context:
 
     def _units(self, location):
         return frozenset() if isinstance(location, (Imm, _StackLoc)) or location is None else units(self.target, location)
+
+    def _can_part(self, location):
+        return isinstance(location, Imm) or can_part(self.target, location)
 
     def _part(self, location, which):
         if isinstance(location, Imm):
@@ -193,7 +204,7 @@ def _move(ctx, src, dst, width, busy, protected, flags=False, split=True):
             best = sequence
     def edge(left, right):
         routes = list(_direct(ctx, left, right, width, flags))
-        if width == 16 and split and (isinstance(left, (MemLoc, SlotLoc)) or isinstance(right, (MemLoc, SlotLoc))):
+        if width == 16 and split and ctx._can_part(left) and ctx._can_part(right) and (isinstance(left, (MemLoc, SlotLoc)) or isinstance(right, (MemLoc, SlotLoc))):
             native_op = "ld" if isinstance(left, (MemLoc, SlotLoc)) else "st"
             if not ctx.forms.get((native_op, width)) and (isinstance(left, RegLoc) or isinstance(right, RegLoc)):
                 pairs = [(ctx._part(left, p), ctx._part(right, p), 8) for p in ("lo", "hi")]
@@ -227,7 +238,7 @@ def _move(ctx, src, dst, width, busy, protected, flags=False, split=True):
                     accept(sequence)
     else:
         search(src, [], (src,), 0)
-        if width == 16 and split and best is None:
+        if width == 16 and split and best is None and ctx._can_part(src) and ctx._can_part(dst):
             pairs = [(ctx._part(src, p), ctx._part(dst, p), 8) for p in ("lo", "hi")]
             pieces = _parallel(ctx, pairs, busy, protected, flags)
             if pieces is not None:
@@ -262,7 +273,8 @@ def _parallel(ctx, pairs, busy, held=frozenset(), flags=False):
             pending.remove(selected)
             protected.update(ctx._units(dst))
             continue
-        selected = min(pending, key=lambda p: ctx._position(p[1]))
+        blockers = [p for p in pending if any(ctx._units(q[1]) & ctx._units(p[0]) for q in pending if q is not p)]
+        selected = min(blockers or pending, key=lambda p: ctx._position(p[1]))
         src, dst, width = selected
         used = set(busy) | protected
         for left, right, _ in pending:
@@ -400,28 +412,63 @@ def expand(ctx, instr, locs, busy, flags_must_survive=False):
     dst = locs[instr.dst] if instr.dst is not None else None
     width = instr.dst.width if instr.dst is not None else instr.args[-1].width
     op, flags = instr.op, flags_must_survive
+    cache_key = (op, instr.meta.get("space"), width, sources, dst, frozenset(busy), flags)
+    if cache_key in ctx._expand_cache:
+        return ctx._expand_cache[cache_key]
     candidates = []
     if op in ("mov", "const"):
         candidate = _move(ctx, sources[0], dst, width, busy, set(), flags)
         if candidate is not None:
             candidates.append(candidate)
     elif op in ("trunc", "hi", "zext", "pack"):
+        if op in ("trunc", "hi", "zext"):
+            candidates.extend(_generic(ctx, op, width, {"a": sources[0]}, dst, busy, flags))
         if op in ("trunc", "hi"):
-            pairs = [(ctx._part(sources[0], "lo" if op == "trunc" else "hi"), dst, 8)]
-        elif op == "zext":
-            pairs = [(sources[0], ctx._part(dst, "lo"), 8), (Imm(0, 8), ctx._part(dst, "hi"), 8)]
+            if ctx._can_part(sources[0]):
+                pairs = [(ctx._part(sources[0], "lo" if op == "trunc" else "hi"), dst, 8)]
+                candidate = _parallel(ctx, pairs, busy, flags=flags)
+                if candidate is not None:
+                    candidates.append(candidate)
+            else:
+                which = "lo" if op == "trunc" else "hi"
+                for temp in ctx.registers:
+                    if _width(ctx.target, temp.name) != 16 or not can_part(ctx.target, temp) or ctx._units(temp) & busy:
+                        continue
+                    pre = _move(ctx, sources[0], temp, 16, busy, set(), flags)
+                    if pre is None:
+                        continue
+                    post = _move(ctx, ctx._part(temp, which), dst, 8, busy, set(), flags)
+                    if post is not None:
+                        candidates.append([*pre, *post])
+        elif ctx._can_part(dst):
+            if op == "zext":
+                pairs = [(sources[0], ctx._part(dst, "lo"), 8), (Imm(0, 8), ctx._part(dst, "hi"), 8)]
+            else:
+                pairs = [(sources[0], ctx._part(dst, "hi"), 8), (sources[1], ctx._part(dst, "lo"), 8)]
+            candidate = _parallel(ctx, pairs, busy, flags=flags)
+            if candidate is not None:
+                candidates.append(candidate)
         else:
-            pairs = [(sources[0], ctx._part(dst, "hi"), 8), (sources[1], ctx._part(dst, "lo"), 8)]
-        candidate = _parallel(ctx, pairs, busy, flags=flags)
-        if candidate is not None:
-            candidates.append(candidate)
+            for temp in ctx.registers:
+                if _width(ctx.target, temp.name) != 16 or not can_part(ctx.target, temp) or ctx._units(temp) & busy:
+                    continue
+                if op == "zext":
+                    pairs = [(sources[0], ctx._part(temp, "lo"), 8), (Imm(0, 8), ctx._part(temp, "hi"), 8)]
+                else:
+                    pairs = [(sources[0], ctx._part(temp, "hi"), 8), (sources[1], ctx._part(temp, "lo"), 8)]
+                pre = _parallel(ctx, pairs, busy, flags=flags)
+                if pre is None:
+                    continue
+                post = _move(ctx, temp, dst, 16, busy, set(), flags)
+                if post is not None:
+                    candidates.append([*pre, *post])
     else:
         canonical = ("ld" if isinstance(sources[0], Imm) else "ld_ind") if op == "load" else ("st" if isinstance(sources[0], Imm) else "st_ind") if op == "store" else op
         args = dict(zip(("a", "b"), sources))
         if op in ("load", "store") and isinstance(sources[0], Imm):
             args["a"] = MemLoc(instr.meta["space"], sources[0].value)
         arrangements = [args]
-        if canonical in ("add", "and", "or", "xor"):
+        if canonical in ("add", "mul", "and", "or", "xor"):
             arrangements.append({"a": sources[1], "b": sources[0]})
         for arguments in arrangements:
             if op in ("load", "store"):
@@ -431,7 +478,7 @@ def expand(ctx, instr, locs, busy, flags_must_survive=False):
                         candidates.extend(_generic(ctx, canonical, width, arguments, dst, busy, flags, only_form=form))
             else:
                 candidates.extend(_generic(ctx, canonical, width, arguments, dst, busy, flags))
-        if op in ("shl", "shr") and isinstance(sources[1], Imm):
+        if op in ("shl", "shr", "ashr") and isinstance(sources[1], Imm):
             count = sources[1].value
             if count > 0:
                 for form in ctx.forms.get((op, width), ()):
@@ -443,9 +490,12 @@ def expand(ctx, instr, locs, busy, flags_must_survive=False):
         if op == "neg":
             candidates.extend(_generic(ctx, "sub", width, {"a": Imm(0, width), "b": sources[0]}, dst, busy, flags))
     if not candidates:
+        ctx._expand_cache[cache_key] = None
         return None
-    selected = min(candidates, key=ctx._key)
-    return Expansion(selected, ctx._key(selected)[:2])
+    selected = tuple(min(candidates, key=ctx._key))
+    result = Expansion(selected, ctx._key(selected)[:2])
+    ctx._expand_cache[cache_key] = result
+    return result
 
 
 def expand_branch(ctx, cond, a, b, locs, busy, next_block):
@@ -453,45 +503,158 @@ def expand_branch(ctx, cond, a, b, locs, busy, next_block):
 
 
 def _expand_branch(ctx, cond, a, b, locs, busy, next_block, *, msb0_ok):
-    mirror = {"eq": "eq", "ne": "ne", "ltu": "gtu", "gtu": "ltu", "leu": "geu", "geu": "leu"}
-    inverse = {"eq": "ne", "ne": "eq", "ltu": "geu", "geu": "ltu", "gtu": "leu", "leu": "gtu"}
+    mirror = {"eq": "eq", "ne": "ne", "ltu": "gtu", "gtu": "ltu", "leu": "geu", "geu": "leu",
+              "lts": "gts", "gts": "lts", "les": "ges", "ges": "les"}
+    inverse = {"eq": "ne", "ne": "eq", "ltu": "geu", "geu": "ltu", "gtu": "leu", "leu": "gtu",
+               "lts": "ges", "ges": "lts", "gts": "les", "les": "gts",
+               "bit0": "bit1", "bit1": "bit0"}
     def position(value):
         return value if isinstance(value, Imm) else locs[value]
     yes, no = ctx._branch_targets
+    cache_key = (
+        cond, a.width, position(a), position(b), frozenset(busy),
+        ctx._optimistic, ctx._branch_targets, None if ctx._optimistic else next_block, msb0_ok,
+    )
+    if cache_key in ctx._branch_cache:
+        return ctx._branch_cache[cache_key]
     candidates = []
-    for left, right, desired in ((a, b, cond), (b, a, mirror[cond])):
-        for compare in ctx.forms.get(("cmp", a.width), ()):
-            for branch in ctx.forms.get(("br", 0), ()):
-                flag, tested = next(iter(branch.flags_read.items()))
-                word = (compare.flags_write or {}).get(flag)
-                if word not in _FLAG_RELATIONS or (word in _MSB0_FLAGS and msb0_ok is not True):
+    def finish(emitted, falling):
+        if next_block != falling and not ctx._optimistic:
+            jumps = ctx.forms.get(("jmp", 0), ())
+            if not jumps:
+                return
+            for jump in jumps:
+                target = next(o for o in jump.operands if isinstance(o, T))
+                item = MInstr(jump, {target.name: _TargetRef(falling)}, _busy=frozenset(busy))
+                if not _conflicts(ctx, _writes(ctx, item), busy):
+                    candidates.append([*emitted, item])
+        else:
+            candidates.append(emitted)
+    if cond in ("bit0", "bit1"):
+        for form in ctx.forms.get(("br_bit", a.width), ()):
+            if form.cond == cond:
+                taken, falling = yes, no
+            elif form.cond == inverse[cond]:
+                taken, falling = no, yes
+            else:
+                continue
+            target_op = next(o for o in form.operands if isinstance(o, T))
+            for values, moves, held, _ in _bindings(ctx, form, {"a": position(a), "b": position(b)}, None, busy):
+                before = _parallel(ctx, moves, busy, held, False)
+                if before is None:
                     continue
-                relation = _FLAG_RELATIONS[word][tested]
-                if relation == desired:
+                branch_instruction = MInstr(form, {**values, target_op.name: _TargetRef(taken)}, _busy=frozenset(busy))
+                if not _conflicts(ctx, _writes(ctx, branch_instruction), busy):
+                    finish([*before, branch_instruction], falling)
+    else:
+        for left, right, desired in ((a, b, cond), (b, a, mirror[cond])):
+            for compare in ctx.forms.get(("cmp", a.width), ()):
+                for branch in ctx.forms.get(("br", 0), ()):
+                    flag, tested = next(iter(branch.flags_read.items()))
+                    word = (compare.flags_write or {}).get(flag)
+                    if word not in _FLAG_RELATIONS or (word in _MSB0_FLAGS and msb0_ok is not True):
+                        continue
+                    relation = _FLAG_RELATIONS[word][tested]
+                    if relation == desired:
+                        taken, falling = yes, no
+                    elif relation == inverse[desired]:
+                        taken, falling = no, yes
+                    else:
+                        continue
+                    plans = _generic(ctx, "cmp", a.width, {"a": position(left), "b": position(right)}, None, busy, False, only_form=compare)
+                    for sequence in plans:
+                        operand = next(o for o in branch.operands if isinstance(o, T))
+                        branch_instruction = MInstr(branch, {operand.name: _TargetRef(taken)}, _busy=frozenset(busy))
+                        if _conflicts(ctx, _writes(ctx, branch_instruction), busy):
+                            continue
+                        finish([*sequence, branch_instruction], falling)
+            for form in ctx.forms.get(("br_cmp", a.width), ()):
+                if form.cond == desired:
                     taken, falling = yes, no
-                elif relation == inverse[desired]:
+                elif form.cond == inverse[desired]:
                     taken, falling = no, yes
                 else:
                     continue
-                plans = _generic(ctx, "cmp", a.width, {"a": position(left), "b": position(right)}, None, busy, False, only_form=compare)
-                for sequence in plans:
-                    operand = next(o for o in branch.operands if isinstance(o, T))
-                    branch_instruction = MInstr(branch, {operand.name: _TargetRef(taken)}, _busy=frozenset(busy))
-                    if _conflicts(ctx, _writes(ctx, branch_instruction), busy):
+                target_op = next(o for o in form.operands if isinstance(o, T))
+                for values, moves, held, _ in _bindings(ctx, form, {"a": position(left), "b": position(right)}, None, busy):
+                    before = _parallel(ctx, moves, busy, held, False)
+                    if before is None:
                         continue
-                    emitted = [*sequence, branch_instruction]
-                    if next_block != falling and not ctx._optimistic:
-                        jumps = ctx.forms.get(("jmp", 0), ())
-                        if not jumps:
-                            continue
-                        for jump in jumps:
-                            target = next(o for o in jump.operands if isinstance(o, T))
-                            item = MInstr(jump, {target.name: _TargetRef(falling)}, _busy=frozenset(busy))
-                            if not _conflicts(ctx, _writes(ctx, item), busy):
-                                candidates.append([*emitted, item])
-                    else:
-                        candidates.append(emitted)
+                    branch_instruction = MInstr(form, {**values, target_op.name: _TargetRef(taken)}, _busy=frozenset(busy))
+                    if not _conflicts(ctx, _writes(ctx, branch_instruction), busy):
+                        finish([*before, branch_instruction], falling)
     if not candidates:
+        ctx._branch_cache[cache_key] = None
         return None
-    selected = min(candidates, key=ctx._key)
-    return Expansion(selected, ctx._key(selected)[:2])
+    selected = tuple(min(candidates, key=ctx._key))
+    result = Expansion(selected, ctx._key(selected)[:2])
+    ctx._branch_cache[cache_key] = result
+    return result
+
+
+def _expand_br_dec(ctx, cond, dst_vreg, src_vreg, locs, busy, next_block):
+    inverse = {"nz": "z", "z": "nz"}
+    dst_loc = locs[dst_vreg]
+    src_loc = locs[src_vreg]
+    width = dst_vreg.width
+    yes, no = ctx._branch_targets
+    cache_key = (
+        "br_dec", cond, width, src_loc, dst_loc, frozenset(busy),
+        ctx._optimistic, ctx._branch_targets, None if ctx._optimistic else next_block,
+    )
+    if cache_key in ctx._branch_cache:
+        return ctx._branch_cache[cache_key]
+    candidates = []
+    def finish(emitted, falling):
+        if next_block != falling and not ctx._optimistic:
+            jumps = ctx.forms.get(("jmp", 0), ())
+            if not jumps:
+                return
+            for jump in jumps:
+                target = next(o for o in jump.operands if isinstance(o, T))
+                item = MInstr(jump, {target.name: _TargetRef(falling)}, _busy=frozenset(busy))
+                if not _conflicts(ctx, _writes(ctx, item), busy):
+                    candidates.append([*emitted, item])
+        else:
+            candidates.append(emitted)
+    if isinstance(dst_loc, RegLoc):
+        for form in ctx.forms.get(("br_dec", width), ()):
+            if form.cond == cond:
+                taken, falling = yes, no
+            elif form.cond == inverse[cond]:
+                taken, falling = no, yes
+            else:
+                continue
+            d_name, a_name = form.bind["dst"], form.bind["a"]
+            d_op = next(o for o in form.operands if o.name == d_name)
+            a_op = next(o for o in form.operands if o.name == a_name)
+            t_op = next(o for o in form.operands if isinstance(o, T))
+            if dst_loc.name not in ctx.classes[d_op.cls]:
+                continue
+            a_choices = (
+                [dst_loc.name] if d_name == a_name
+                else ([src_loc.name] if isinstance(src_loc, RegLoc) and src_loc.name in ctx.classes[a_op.cls]
+                      else [n for n in ctx.classes[a_op.cls] if not ctx._units(RegLoc(n)) & busy])
+            )
+            for a_reg in a_choices:
+                before = _parallel(ctx, [(src_loc, RegLoc(a_reg), width)], busy)
+                if before is None:
+                    continue
+                vals = {d_name: dst_loc.name, a_name: a_reg, t_op.name: _TargetRef(taken)}
+                br_instr = MInstr(form, vals, _busy=frozenset(busy))
+                if not _conflicts(ctx, _writes(ctx, br_instr), busy):
+                    finish([*before, br_instr], falling)
+    if not candidates:
+        sub_exp = expand(ctx, Instr("sub", dst_vreg, (src_vreg, Imm(1, width))), locs, busy)
+        if sub_exp is not None:
+            br_cond = "ne" if cond == "nz" else "eq"
+            br_exp = _expand_branch(ctx, br_cond, dst_vreg, Imm(0, width), locs, busy, next_block, msb0_ok=False)
+            if br_exp is not None:
+                candidates.append([*sub_exp.mir, *br_exp.mir])
+    if not candidates:
+        ctx._branch_cache[cache_key] = None
+        return None
+    selected = tuple(min(candidates, key=ctx._key))
+    result = Expansion(selected, ctx._key(selected)[:2])
+    ctx._branch_cache[cache_key] = result
+    return result

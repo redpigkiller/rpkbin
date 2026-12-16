@@ -716,8 +716,7 @@ class SettingsDialog(QDialog):
         return self._working_cfg.startup_script
 
     def _open_startup_editor(self):
-        # Windows .py associations may execute Python. Select an actual text
-        # editor explicitly, never shell-open the script.
+        # Ref: ADR-0008 — launch explicit text editor; never shell-open .py on Windows
         try:
             self.startup_store.initialize(self._working_cfg.startup_script)
             self._startup_revision = self.startup_store.revision()

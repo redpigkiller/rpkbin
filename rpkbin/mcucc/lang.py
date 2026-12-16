@@ -13,6 +13,8 @@ __all__ = [
     "asm",
     "extern",
     "fn",
+    "i16",
+    "i8",
     "mem",
     "run_reference",
     "u16",
@@ -23,6 +25,7 @@ __all__ = [
 class _UInt(int):
     _width = None
     _space = None
+    _signed = False
 
     def __new__(cls, value):
         if not isinstance(value, int) or isinstance(value, bool):
@@ -34,7 +37,7 @@ class _UInt(int):
 
     def _other(self, value):
         if isinstance(value, _UInt):
-            if (value._width, value._space) != (self._width, self._space):
+            if (value._width, value._space, value._signed) != (self._width, self._space, self._signed):
                 raise TypeError("unsigned operand types differ")
         elif type(value) is not int:
             raise TypeError(f"unsigned operation requires integer, got {value!r}")
@@ -71,6 +74,29 @@ class _UInt(int):
 
     __rxor__ = __xor__
 
+    def __mul__(self, value):
+        return self._wrap(int(self) * self._other(value))
+
+    __rmul__ = __mul__
+
+    def __floordiv__(self, value):
+        denom = self._other(value)
+        return self._wrap(0 if denom == 0 else int(self) // denom)
+
+    def __rfloordiv__(self, value):
+        num = self._other(value)
+        denom = int(self)
+        return self._wrap(0 if denom == 0 else num // denom)
+
+    def __mod__(self, value):
+        denom = self._other(value)
+        return self._wrap(int(self) if denom == 0 else int(self) % denom)
+
+    def __rmod__(self, value):
+        num = self._other(value)
+        denom = int(self)
+        return self._wrap(num if denom == 0 else num % denom)
+
     def __invert__(self):
         return self._wrap(~int(self))
 
@@ -78,18 +104,28 @@ class _UInt(int):
         return self._wrap(-int(self))
 
     def __lshift__(self, amount):
+        if isinstance(amount, _UInt):
+            if amount._signed or amount._space is not None:
+                raise TypeError("shift amount requires unsigned integer")
+            shift = int(amount)
+            return self._wrap(0) if shift >= self._width else self._wrap(int(self) << shift)
         if type(amount) is not int or not 0 <= amount < self._width:
             raise ValueError(f"shift {amount!r} outside unsigned width {self._width}")
         return self._wrap(int(self) << amount)
 
     def __rshift__(self, amount):
+        if isinstance(amount, _UInt):
+            if amount._signed or amount._space is not None:
+                raise TypeError("shift amount requires unsigned integer")
+            shift = int(amount)
+            return self._wrap(0) if shift >= self._width else self._wrap(int(self) >> shift)
         if type(amount) is not int or not 0 <= amount < self._width:
             raise ValueError(f"shift {amount!r} outside unsigned width {self._width}")
         return self._wrap(int(self) >> amount)
 
     def __eq__(self, value):
         if isinstance(value, _UInt):
-            if (value._width, value._space) != (self._width, self._space):
+            if (value._width, value._space, value._signed) != (self._width, self._space, self._signed):
                 return NotImplemented
             return int(self) == int(value)
         if type(value) is int:
@@ -120,6 +156,94 @@ class u8(_UInt):
 
 
 class u16(_UInt):
+    _width = 16
+
+
+class _SInt(_UInt):
+    _signed = True
+
+    def __new__(cls, value):
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise TypeError(f"signed value requires integer, got {value!r}")
+        half = 1 << (cls._width - 1)
+        mask = (1 << cls._width) - 1
+        if not isinstance(value, _UInt) and not -half <= value < half:
+            raise ValueError(f"value {value} outside signed width {cls._width}")
+        return int.__new__(cls, ((int(value) + half) & mask) - half)
+
+    def _other(self, value):
+        if isinstance(value, _UInt):
+            if (value._width, value._space, value._signed) != (self._width, self._space, self._signed):
+                raise TypeError("signed operand types differ")
+        elif type(value) is not int:
+            raise TypeError(f"signed operation requires integer, got {value!r}")
+        else:
+            half = 1 << (self._width - 1)
+            if not -half <= value < half:
+                raise ValueError(f"constant {value} outside signed width {self._width}")
+        return int(value)
+
+    def _wrap(self, value):
+        half = 1 << (self._width - 1)
+        mask = (1 << self._width) - 1
+        return int.__new__(type(self), ((value + half) & mask) - half)
+
+    def __floordiv__(self, value):
+        denom = self._other(value)
+        if denom == 0:
+            return self._wrap(0)
+        q, r = divmod(abs(int(self)), abs(denom))
+        return self._wrap(-q if (int(self) < 0) != (denom < 0) else q)
+
+    def __rfloordiv__(self, value):
+        num = self._other(value)
+        denom = int(self)
+        if denom == 0:
+            return self._wrap(0)
+        q, _ = divmod(abs(num), abs(denom))
+        return self._wrap(-q if (num < 0) != (denom < 0) else q)
+
+    def __mod__(self, value):
+        denom = self._other(value)
+        if denom == 0:
+            return self._wrap(int(self))
+        _, r = divmod(abs(int(self)), abs(denom))
+        return self._wrap(-r if int(self) < 0 else r)
+
+    def __rmod__(self, value):
+        num = self._other(value)
+        denom = int(self)
+        if denom == 0:
+            return self._wrap(num)
+        _, r = divmod(abs(num), abs(denom))
+        return self._wrap(-r if num < 0 else r)
+
+    def __lshift__(self, amount):
+        if isinstance(amount, _UInt):
+            if amount._signed or amount._space is not None:
+                raise TypeError("shift amount requires unsigned integer")
+            shift = int(amount)
+            return self._wrap(0) if shift >= self._width else self._wrap(int(self) << shift)
+        if type(amount) is not int or not 0 <= amount < self._width:
+            raise ValueError(f"shift {amount!r} outside signed width {self._width}")
+        return self._wrap(int(self) << amount)
+
+    def __rshift__(self, amount):
+        if isinstance(amount, _UInt):
+            if amount._signed or amount._space is not None:
+                raise TypeError("shift amount requires unsigned integer")
+            shift = int(amount)
+            return self._wrap(-1 if int(self) < 0 else 0) if shift >= self._width else self._wrap(int(self) >> shift)
+        if type(amount) is not int or not 0 <= amount < self._width:
+            raise ValueError(f"shift {amount!r} outside signed width {self._width}")
+        return self._wrap(int(self) >> amount)
+
+
+class i8(_SInt):
+    _width = 8
+
+
+class i16(_SInt):
     _width = 16
 
 
@@ -208,7 +332,8 @@ class _ReferenceTree(ast.NodeTransformer):
         if ty is None or ty.width < 1:
             return node
         if ty.space is None:
-            callee = ast.Name(id="u8" if ty.width == 8 else "u16", ctx=ast.Load())
+            name = ("i8" if ty.width == 8 else "i16") if getattr(ty, "signed", False) else ("u8" if ty.width == 8 else "u16")
+            callee = ast.Name(id=name, ctx=ast.Load())
         else:
             callee = ast.Call(func=ast.Name(id="Ptr", ctx=ast.Load()), args=[ast.Constant(ty.space)], keywords=[])
         return ast.copy_location(ast.Call(func=callee, args=[node], keywords=[]), node)
@@ -219,6 +344,9 @@ class _ReferenceTree(ast.NodeTransformer):
     def visit_FunctionDef(self, node):
         old = self._function
         self._function = self._typed.functions[node.name]
+        if self._function.external and not self._function.ir_lowerable:
+            self._function = old
+            return node
         self.generic_visit(node)
         self._function = old
         return node
@@ -233,6 +361,13 @@ class _ReferenceTree(ast.NodeTransformer):
         self.generic_visit(node)
         if self._function is not None and isinstance(node.targets[0], ast.Name):
             node.value = self._cast(node.value, self._function.variables[node.targets[0].id])
+        elif self._function is not None and isinstance(node.targets[0], ast.Tuple) and ty is not None and ty.width == -2:
+            widths = [ast.Tuple(elts=[ast.Constant(item.width), ast.Constant(bool(getattr(item, "signed", False)))], ctx=ast.Load()) for item in ty.items]
+            node.value = ast.copy_location(
+                ast.Call(func=ast.Name(id="_mcucc_tuple", ctx=ast.Load()),
+                         args=[node.value, ast.Tuple(elts=widths, ctx=ast.Load())], keywords=[]),
+                node.value,
+            )
         elif self._function is not None and isinstance(node.targets[0], ast.Subscript):
             node.value = self._cast(node.value, ty)
         return node
@@ -248,6 +383,10 @@ class _ReferenceTree(ast.NodeTransformer):
 
     def visit_UnaryOp(self, node):
         ty = self._function.expressions.get(node) if self._function is not None else None
+        if (isinstance(node.op, ast.USub) and self._function is not None
+                and self._function.expressions.get(node.operand) is None
+                and ty is not None and ty.width > 0):
+            return self._cast(node, ty)
         self.generic_visit(node)
         if ty is not None and ty.width > 0:
             node.operand = self._cast(node.operand, ty)
@@ -265,7 +404,14 @@ class _ReferenceTree(ast.NodeTransformer):
 
     def visit_Return(self, node):
         if node.value is not None:
-            node.value = self._cast(self.visit(node.value), self._function.ret)
+            if self._function.ret is not None and self._function.ret.width == -2 and isinstance(node.value, ast.Tuple):
+                node.value = ast.copy_location(
+                    ast.Tuple(elts=[self._cast(self.visit(e), item) for e, item in zip(node.value.elts, self._function.ret.items)],
+                              ctx=ast.Load()),
+                    node.value,
+                )
+            else:
+                node.value = self._cast(self.visit(node.value), self._function.ret)
         return node
 
     def visit_For(self, node):
@@ -289,7 +435,7 @@ class _ReferenceTree(ast.NodeTransformer):
         return self.generic_visit(node)
 
 
-def run_reference(module_path_or_source, func_name, args, memory, *, addr_bits):
+def run_reference(module_path_or_source, func_name, args, memory, *, addr_bits, target=None):
     from .frontend import _parse_reference
     filename = "<reference>"
     if isinstance(module_path_or_source, Path) or (isinstance(module_path_or_source, str) and "\n" not in module_path_or_source and module_path_or_source.endswith(".py")):
@@ -300,7 +446,7 @@ def run_reference(module_path_or_source, func_name, args, memory, *, addr_bits):
             raise SourceError(f"{filename}:1: cannot read source: {exc}") from exc
     else:
         source = module_path_or_source
-    typed = _parse_reference(source, addr_bits, filename)
+    typed = _parse_reference(source, addr_bits, filename, op_target=target)
     if func_name not in typed.functions:
         raise SourceError(f"{filename}:1: function {func_name!r} not found")
     values = deepcopy(memory)
@@ -311,14 +457,18 @@ def run_reference(module_path_or_source, func_name, args, memory, *, addr_bits):
         if space not in pointer_types:
             pointer_types[space] = type("_Pointer", (_UInt,), {"_width": addr_bits[space], "_space": space})
         return pointer_types[space]
-    namespace = {"u8": u8, "u16": u16, "Ptr": pointer, "mem": _Memory(values, addr_bits),
-                 "fn": fn, "extern": extern, "asm": asm}
+    def _cast_tuple(result, specs):
+        return tuple(((i8 if w == 8 else i16) if signed else (u8 if w == 8 else u16))(v) for v, (w, signed) in zip(result, specs))
+    namespace = {"u8": u8, "u16": u16, "i8": i8, "i16": i16, "Ptr": pointer, "mem": _Memory(values, addr_bits),
+                 "fn": fn, "extern": extern, "asm": asm, "_mcucc_tuple": _cast_tuple}
     tree = ast.fix_missing_locations(_ReferenceTree(typed).visit(typed.tree))
     function = typed.functions[func_name]
     if len(args) != len(function.params):
         raise SourceError(f"{filename}:1: argument count mismatch for {func_name!r}")
-    converted = tuple((pointer(ty.space) if ty.space else u8 if ty.width == 8 else u16)(value)
-                      for value, (_, ty) in zip(args, function.params))
+    converted = tuple(
+        (pointer(ty.space) if ty.space else (i8 if ty.width == 8 else i16) if getattr(ty, "signed", False) else (u8 if ty.width == 8 else u16))(value)
+        for value, (_, ty) in zip(args, function.params)
+    )
     remaining = 100000
     def trace(frame, event, arg):
         nonlocal remaining

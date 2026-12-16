@@ -2911,7 +2911,6 @@ const ChartWorkspace = (() => {
     const lane = row.lane;
     menu.append(make('div', lane.label, {className: 'wf-ctx-label'}));
 
-    // Reveal in Raw Log (explicit action replacing single-click log popup)
     let logPoint = hoverPoint;
     if (!logPoint && cursorA != null && data) {
       if (!waveGeometry.has(key)) waveGeometry.set(key, ChartMath.waveSegments(data, lane));
@@ -4048,7 +4047,6 @@ const ChartWorkspace = (() => {
       overlayCtx.setTransform(overlayCanvas.width / width, 0, 0, overlayCanvas.height / height, 0, 0);
       overlayCtx.clearRect(0, 0, width, height);
       if (data && range) {
-        // Highlight selected lane row softly in waveform view.
         if (selectedRowKey) {
           const entry = (rendered.waves ?? []).find(w => w.row.key === selectedRowKey);
           if (entry) {
@@ -4056,7 +4054,6 @@ const ChartWorkspace = (() => {
             overlayCtx.fillRect(rect.left, entry.visible[0], rect.right - rect.left, entry.visible[1] - entry.visible[0]);
           }
         }
-        // Shade A..B measurement band + dashed B cursor + delta badge.
         if (cursorA != null && cursorB != null) {
           const ax = spanX(rect, cursorA), bx = spanX(rect, cursorB);
           const xLo = clamp(Math.min(ax, bx), rect.left, rect.right);
@@ -4104,7 +4101,6 @@ const ChartWorkspace = (() => {
         drawCursorLine(cursorA, '#facc15', false, 'A');
         drawCursorLine(cursorB, '#38bdf8', true, 'B');
 
-        // Hover hairline & snap target marker
         if (hover && hover.px >= rect.left && hover.px <= rect.right && hover.py >= rect.top && hover.py <= rect.bottom) {
           let hx = hover.px;
           let snappedPoint = false;
@@ -4132,7 +4128,6 @@ const ChartWorkspace = (() => {
             overlayCtx.fill();
           }
         }
-        // Active Verdi 4-direction drag stroke / Zoom Box
         if (drag && drag.mode === 'zoombox' && drag.moved) {
           const stroke = ChartMath.classifyDragStroke(drag.curPx - drag.px, drag.curPy - drag.py);
           const strokeLabel = stroke === 'zoom_out' ? 'Zoom Out ↗' : stroke === 'zoom_fit' ? 'Fit All ↙' : 'Zoom Area';
@@ -4782,7 +4777,6 @@ const ChartWorkspace = (() => {
     node('chartFindNext')?.addEventListener('click', () => find('forward'));
     node('chartContinueFind')?.addEventListener('click', () => find(null, true));
 
-    // Keyboard navigation for Hierarchy Tree, Signal Rows, Context Menu, and File Browser List
     node('chartHierarchyTree')?.addEventListener('keydown', event => {
       const tree = node('chartHierarchyTree');
       const items = Array.from(tree?.querySelectorAll?.('[role="treeitem"]') || []);
@@ -4998,7 +4992,6 @@ const ChartWorkspace = (() => {
       }
     });
 
-    // Horizontal timeline scrollbar (scroll arrows + track click + draggable thumb + keyboard)
     node('chartHScrollLeft')?.addEventListener('click', () => pan(-.25));
     node('chartHScrollRight')?.addEventListener('click', () => pan(.25));
     const hTrack = node('chartHScrollTrack'), hThumb = node('chartHScrollThumb');
@@ -5077,7 +5070,6 @@ const ChartWorkspace = (() => {
       });
     }
 
-    // Synchronize vertical scroll 1:1 between #chartPlot and #chartSignalRows
     const signalRowsEl = node('chartSignalRows');
     box?.addEventListener('scroll', () => {
       if (syncScrollLock) return;
@@ -5094,7 +5086,6 @@ const ChartWorkspace = (() => {
       scheduleBasePaint();
     }, {passive: true});
 
-    // Get Signals Hierarchy/Signals splitter + Signal Pane width resizer
     const browserSplit = node('chartBrowserSplit');
     const browserSplitter = node('chartBrowserSplitter');
     const applyBrowserSplitW = next => {
@@ -5152,7 +5143,6 @@ const ChartWorkspace = (() => {
       () => node('chartSignalPane')?.getBoundingClientRect().width || 274,
       applyPaneW);
     node('chartSignalPaneResizer')?.addEventListener('dblclick', autoFitSignalColumns);
-    // Dedicated inverse-delta binding for name/val split inside Signal Pane
     const colHandle = node('chartNameColResizer');
     if (colHandle && typeof colHandle.addEventListener === 'function') {
       colHandle.setAttribute?.('role', 'separator');

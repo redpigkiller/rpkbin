@@ -138,8 +138,7 @@ class WorkspaceSession:
         self._imported_symbols: dict[str, Any] = {}
         self._startup_symbols = {}
         self.array_slices: dict[str, tuple[int, ...]] = {}
-        # Native extension arrays cannot hold Python attributes or weakrefs.
-        # Keep bounded GUI provenance here, without replacing native owners.
+        # Ref: ADR-0007 — store native array provenance in bounded OrderedDict
         self._native_sources = OrderedDict()
         if namespace is None:
             self.reset(seed_demo_vars=seed_demo_vars)
@@ -163,7 +162,6 @@ class WorkspaceSession:
 
     def reload_auto_imports(self, *, run_startup=True) -> None:
         """Re-inject configured auto-import functions without wiping user variables."""
-        # Remove old auto-imported symbols first
         for k, previous in self._imported_symbols.items():
             if self.user_ns.get(k) is previous:
                 del self.user_ns[k]
@@ -267,7 +265,6 @@ class WorkspaceSession:
         try:
             with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
                 for stmt in tree.body:
-                    # Handle expression statement -> evaluate, store in `ans`, and print
                     if isinstance(stmt, ast.Expr):
                         expr_code = compile(
                             ast.Expression(body=stmt.value), "<command>", "eval"
@@ -405,7 +402,6 @@ class WorkspaceSession:
         return False if known_count == size else None
 
     def _build_row_snapshot(self, name: str, val: Any) -> WorkspaceRowSnapshot:
-        # Case 1: FXP Scalar
         if isinstance(val, apy.APyFixed):
             spec = extract_spec(val)
             fmt_str = FormatEngine.format(spec, self.config)
@@ -431,7 +427,6 @@ class WorkspaceSession:
                 is_saturated=bool(getattr(val, "is_saturated", False)),
             )
 
-        # Case 2: FXP Array / Matrix
         if isinstance(val, apy.APyFixedArray):
             spec = extract_spec(val)
             fmt_str = FormatEngine.format(spec, self.config)
@@ -464,7 +459,6 @@ class WorkspaceSession:
                 is_saturated=has_saturation,
             )
 
-        # Case 3: NumPy Array or Python List of numbers
         if isinstance(val, (np.ndarray, list, tuple)):
             try:
                 np_arr = np.asarray(val)
@@ -729,8 +723,6 @@ class WorkspaceSession:
             full_shape=tuple(array.shape), slice_indices=self._slice_for(name, array.shape),
         )
 
-    # ── Mutations triggered by UI ─────────────────────────────────────────
-
     def reformat_variable(
         self,
         name: str,
@@ -910,8 +902,7 @@ class WorkspaceSession:
             else:
                 sources[idx] = (raw_uint_from_apy_scalar(new_cell, spec), target,
                                 getattr(new_cell, "is_saturated", False))
-            # Eviction loses diagnostics only, never numeric data. Bound both
-            # retained native owners and total sparse records.
+            # Ref: ADR-0007 — provenance eviction drops diagnostics only, never numeric data
             while (len(self._native_sources) > 32 or
                    sum(len(entry[2]) for entry in self._native_sources.values()) > 100_000):
                 self._native_sources.popitem(last=False)

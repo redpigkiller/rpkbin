@@ -12,7 +12,7 @@ from .expand import MInstr
 from .frontend import _parse
 from .ir import Imm
 from .lang import run_reference
-from .machine import _in_pool
+from .machine import _in_pool, _ret_locs
 from .target import MemLoc, T
 
 
@@ -124,13 +124,25 @@ def _module(source, name):
     return ast.unparse(tree)
 
 
+def _is_skipped_function(node):
+    for decorator in node.decorator_list:
+        if isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Name):
+            if decorator.func.id == "extern":
+                return True
+            if decorator.func.id == "fn" and any(
+                kw.arg == "inline" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                for kw in decorator.keywords
+            ):
+                return True
+    return False
+
+
 def _function_names(source):
     try:
         tree=ast.parse(source)
     except SyntaxError as exc:
         raise SourceError(f"<source>:{exc.lineno}: {exc.msg}") from exc
-    return [n.name for n in tree.body if isinstance(n,ast.FunctionDef)
-            and not any(isinstance(d,ast.Call) and isinstance(d.func,ast.Name) and d.func.id=="extern" for d in n.decorator_list)]
+    return [n.name for n in tree.body if isinstance(n,ast.FunctionDef) and not _is_skipped_function(n)]
 
 
 def _pointer_range(space, window, pool):
@@ -158,6 +170,14 @@ def _input_sets(function, config, rng, count, window=None):
                     raise UnsupportedError("differential pointer input window is occupied by pool")
                 boundary = [i for i in (0x80, 0xbf) if i in values]
             choices.append(boundary + [rng.choice(values) for _ in range(24)])
+        elif getattr(ty, "signed", False):
+            half = 1 << (ty.width - 1)
+            boundary = (
+                (-half, -half + 1, -2, -1, 0, 1, 2, half - 2, half - 1)
+                if ty.width == 8
+                else (-half, -half + 1, -(1 << 8), -1, 0, 1, (1 << 8) - 1, 1 << 8, half - 2, half - 1)
+            )
+            choices.append(list(boundary) + [rng.randrange(-half, half) for _ in range(24)])
         else:
             boundary = (0, 1, 2, 0x7f, 0x80, limit - 2, limit - 1) if ty.width == 8 else (0, 1, (1 << 8) - 1, 1 << 8, limit // 2 - 1, limit // 2, limit - 1)
             choices.append(list(boundary) + [rng.randrange(limit) for _ in range(24)])
@@ -221,11 +241,13 @@ def run_differential(source, target, sim, config, *, stubs=None, seeds, inputs_p
                    key=lambda f: f.bytes, default=None)
         if call is None:
             raise UnsupportedError(f"{name}: verify driver requires an absolute call form")
-        origin = call.bytes + len(sim.halt_cells)
+        sentinel = call.bytes
+        origin = call.bytes + (len(sim.halt_cells) if sim.halt_cells else 1)
         _, _, _, end = _placement(result.functions, origin)
         external_symbols, external_cells = {}, {}
-        for external, cells in (stubs or {}).items():
+        for external, stub in (stubs or {}).items():
             external_symbols[external] = end
+            cells = stub(end) if callable(stub) else stub
             external_cells.update((end + i, cell) for i, cell in enumerate(cells))
             end += len(cells)
         program = _assemble(result, target, origin, external_symbols)
@@ -286,17 +308,18 @@ def run_differential(source, target, sim, config, *, stubs=None, seeds, inputs_p
                                                          unlisted=space.name not in window, pool=config.spill_pool)
                     else:
                         memory[space.name] = _ReferenceCells(space.addr_bits, reader, cells, space.name, config.spill_pool)
-                for location, value in zip(function._ir.abi["args"], arguments):
-                    _write(instance, sim, target, location, value)
+                for (location, (_, ty)), value in zip(zip(function._ir.abi["args"], typed.params), arguments):
+                    raw_value = int(value) & ((1 << ty.width) - 1)
+                    _write(instance, sim, target, location, raw_value)
                     if isinstance(location, MemLoc):
                         for i in range(location.n):
                             cells = memory[location.space]
                             address = location.addr + i
                             if not shifted or address in cells:
-                                cells[address] = (value >> (i * target.cell_bits)) & ((1 << target.cell_bits) - 1)
+                                cells[address] = (raw_value >> (i * target.cell_bits)) & ((1 << target.cell_bits) - 1)
                 before = {r.name: instance.read(_native(sim, r.name)) for r in target.regs}
                 try:
-                    expected, expected_memory = run_reference(subset, name, arguments, memory, addr_bits=addr_bits)
+                    expected, expected_memory = run_reference(subset, name, arguments, memory, addr_bits=addr_bits, target=target)
                 except TimeoutError:
                     timeouts += 1
                     fn_timeouts += 1
@@ -311,19 +334,32 @@ def run_differential(source, target, sim, config, *, stubs=None, seeds, inputs_p
                 try:
                     if post_check is not None:
                         post_check("before", instance)
+                    if not sim.halt_cells:
+                        instance.add_breakpoint(sentinel)
                     outcome = instance.run(max_steps=200000)
-                    assert outcome.stop_reason == "halted", f"{outcome.stop_reason}, address={instance.read(sim.pc)}"
+                    if sim.halt_cells:
+                        assert outcome.stop_reason == "halted", f"{outcome.stop_reason}, address={instance.read(sim.pc)}"
+                    else:
+                        assert outcome.stop_reason == "breakpoint" and instance.read(sim.pc) == sentinel, (
+                            f"{outcome.stop_reason}, address={instance.read(sim.pc)}")
                     if post_check is not None:
                         post_check("after", instance)
-                    if function._ir.abi["ret"] is not None:
-                        actual = _read(instance, sim, target, function._ir.abi["ret"])
-                        assert actual == int(expected), f"return {actual} != {expected}"
+                    ret_abi = function._ir.abi["ret"]
+                    if isinstance(ret_abi, tuple):
+                        actual = tuple(_read(instance, sim, target, loc) for loc in ret_abi)
+                        expected_vals = tuple(int(x) & ((1 << item.width) - 1) for x, item in zip(expected, typed.ret.items))
+                        assert actual == expected_vals, f"return {actual} != {expected_vals}"
+                    elif ret_abi is not None:
+                        actual = _read(instance, sim, target, ret_abi)
+                        expected_val = int(expected) & ((1 << typed.ret.width) - 1)
+                        assert actual == expected_val, f"return {actual} != {expected_val}"
                     for space, cells in expected_memory.items():
                         if shifted and space not in window:
                             continue
                         pool = config.spill_pool.get(space)
+                        stack = (sim.stack_bounds or {}).get(space)
                         for address, value in cells.items():
-                            if pool is None or not pool[0] <= address <= pool[1]:
+                            if (pool is None or not pool[0] <= address <= pool[1]) and (stack is None or not stack[0] <= address <= stack[1]):
                                 actual = instance.read(f"{_native(sim, space)}[{address}]")
                                 assert actual == value, f"{space}[{address}]: {actual} != {value}"
                     for reg in target.regs:
@@ -335,3 +371,154 @@ def run_differential(source, target, sim, config, *, stubs=None, seeds, inputs_p
         if fn_attempts and fn_timeouts * 10 > fn_attempts:
             failures.append((name, "reference timeout ratio", fn_timeouts, fn_attempts))
     return DiffReport(checked, tuple(failures), tuple(unsupported), timeouts,tuple(unverified))
+
+
+def verify_assembly(
+    asm_text,
+    target,
+    sim,
+    *,
+    mcu,
+    fn_name,
+    abi,
+    arg_widths,
+    ret_width,
+    expected_fn,
+    window,
+    stubs=None,
+    seeds=(0,),
+    inputs_per_function=25,
+    spill_pool=None,
+    post_check=None,
+):
+    """Assemble and differentially test raw assembly against a Python reference."""
+    from ..isasim.assembler import assemble
+
+    spill_pool = dict(spill_pool or {})
+    addr_bits = {s.name: s.addr_bits for s in target.spaces if s.kind == "data"}
+    _validate_window(window, addr_bits)
+    shifted = isinstance(window, Mapping)
+    call = min(
+        (f for f in target.forms if f.op == "call" and any(isinstance(o, T) and o.abs_bits is not None for o in f.operands)),
+        key=lambda f: f.bytes,
+        default=None,
+    )
+    if call is None:
+        raise UnsupportedError(f"{fn_name}: verify driver requires an absolute call form")
+    sentinel = call.bytes
+    origin = call.bytes + (len(sim.halt_cells) if sim.halt_cells else 1)
+    stub_map = dict(stubs or {})
+    pass1 = assemble(mcu, f".ORG 0x{origin:x}\n{asm_text}\n", defines={k: 0 for k in stub_map})
+    end = (max(pass1.cells) + 1) if pass1.cells else origin
+    external_symbols, external_cells = {}, {}
+    for external, stub in stub_map.items():
+        external_symbols[external] = end
+        cells = stub(end) if callable(stub) else stub
+        external_cells.update((end + i, cell) for i, cell in enumerate(cells))
+        end += len(cells)
+    program = assemble(mcu, f".ORG 0x{origin:x}\n{asm_text}\n", defines=external_symbols)
+    program_space = next(s for s in target.spaces if s.kind == "program")
+    if end > 1 << program_space.addr_bits:
+        raise UnsupportedError("program does not fit program address space")
+    entry_addr = program.symbols.get(fn_name, origin)
+    t_operand = next(o for o in call.operands if isinstance(o, T))
+    driver_call = MInstr(call, {t_operand.name: fn_name})
+    driver = (*_encode(driver_call, 0, {fn_name: entry_addr}, target), *sim.halt_cells)
+    program_cells = dict(program.cells)
+    program_cells.update(external_cells)
+    program_cells.update(enumerate(driver))
+    checked, failures = 0, []
+    for seed in seeds:
+        rng = random.Random(seed)
+        choices = []
+        for w in arg_widths:
+            limit = 1 << w
+            if w == 8:
+                boundary = [0, 1, 2, 0x7F, 0x80, limit - 2, limit - 1]
+            else:
+                boundary = [0, 1, (1 << 8) - 1, 1 << 8, limit // 2 - 1, limit // 2, limit - 1]
+            choices.append(boundary + [rng.randrange(limit) for _ in range(max(4, inputs_per_function))])
+        inputs = [()] * inputs_per_function if not choices else []
+        if choices:
+            for idx, vals in enumerate(choices):
+                for val in vals:
+                    row = [rng.choice(c) for c in choices]
+                    row[idx] = val
+                    inputs.append(tuple(row))
+            minimum = max(inputs_per_function, 40 if len(choices) > 1 else len(choices[0]))
+            inputs.extend(tuple(rng.choice(c) for c in choices) for _ in range(max(0, minimum - len(inputs))))
+            inputs = inputs[:max(inputs_per_function, len(boundary) if len(choices) == 1 else inputs_per_function)]
+        for arguments in inputs:
+            try:
+                instance = sim.make_sim()
+                if sim.init is not None:
+                    sim.init(instance)
+            except Exception as exc:
+                raise TargetError(f"simulation binding make_sim/init failed for {fn_name!r}") from exc
+            instance.load_cells(sim.program_space, program_cells)
+            for reg in target.regs:
+                instance.poke(_native(sim, reg.name), rng.getrandbits(reg.bits))
+            memory = {}
+            for space in target.spaces:
+                if space.kind != "data":
+                    continue
+                if shifted:
+                    low, high = window.get(space.name, (0, -1))
+                    addresses = set(range(low, high + 1))
+                else:
+                    addresses = set(range(min(window, 1 << space.addr_bits)))
+                if space.name in spill_pool:
+                    low, high = spill_pool[space.name]
+                    addresses.update(range(low, high + 1))
+                cells = {a: rng.getrandbits(target.cell_bits) for a in sorted(addresses)}
+                instance.load_cells(_native(sim, space.name), cells)
+                memory[space.name] = dict(cells)
+            for location, value in zip(abi["args"], arguments):
+                _write(instance, sim, target, location, value)
+                if isinstance(location, MemLoc):
+                    for i in range(location.n):
+                        addr = location.addr + i
+                        if not shifted or addr in memory[location.space]:
+                            memory[location.space][addr] = (value >> (i * target.cell_bits)) & ((1 << target.cell_bits) - 1)
+            before = {r.name: instance.read(_native(sim, r.name)) for r in target.regs}
+            mem_copy = {s: dict(c) for s, c in memory.items()}
+            expected_ret = expected_fn(arguments, mem_copy)
+            try:
+                if post_check is not None:
+                    post_check("before", instance)
+                if not sim.halt_cells:
+                    instance.add_breakpoint(sentinel)
+                outcome = instance.run(max_steps=200000)
+                if sim.halt_cells:
+                    assert outcome.stop_reason == "halted", f"{outcome.stop_reason}, address={instance.read(sim.pc)}"
+                else:
+                    assert outcome.stop_reason == "breakpoint" and instance.read(sim.pc) == sentinel, (
+                        f"{outcome.stop_reason}, address={instance.read(sim.pc)}")
+                if post_check is not None:
+                    post_check("after", instance)
+                ret_locs = _ret_locs(abi)
+                if isinstance(abi.get("ret"), tuple):
+                    actual = tuple(_read(instance, sim, target, loc) for loc in ret_locs)
+                    assert actual == tuple(int(x) for x in expected_ret), f"return {actual} != {expected_ret}"
+                elif abi.get("ret") is not None:
+                    actual = _read(instance, sim, target, ret_locs[0])
+                    assert actual == int(expected_ret), f"return {actual} != {expected_ret}"
+                for space, cells in mem_copy.items():
+                    if shifted and space not in window:
+                        continue
+                    pool = spill_pool.get(space)
+                    stack = (sim.stack_bounds or {}).get(space)
+                    for address, value in cells.items():
+                        if (pool is None or not pool[0] <= address <= pool[1]) and (stack is None or not stack[0] <= address <= stack[1]):
+                            actual = instance.read(f"{_native(sim, space)}[{address}]")
+                            assert actual == value, f"{space}[{address}]: {actual} != {value}"
+                preserves = set(abi.get("preserves", ()))
+                clobbers = abi.get("clobbers")
+                for reg in target.regs:
+                    must_keep = (reg.name in preserves) or (clobbers is not None and reg.name not in clobbers)
+                    if must_keep:
+                        assert instance.read(_native(sim, reg.name)) == before[reg.name], f"unreported clobber {reg.name}"
+            except AssertionError as exc:
+                failures.append((fn_name, seed, arguments, str(exc), asm_text))
+            checked += 1
+    return DiffReport(checked, tuple(failures), (), 0, ())

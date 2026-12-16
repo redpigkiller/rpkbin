@@ -7,16 +7,25 @@ from .frontend import _Type
 from .ir import Block, Function, Imm, Instr, VReg
 
 
-_OPS = MappingProxyType({ast.Add: "add", ast.Sub: "sub", ast.BitAnd: "and", ast.BitOr: "or",
-                         ast.BitXor: "xor", ast.LShift: "shl", ast.RShift: "shr"})
+_OPS = MappingProxyType({ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul", ast.FloorDiv: "div", ast.Mod: "mod",
+                         ast.BitAnd: "and", ast.BitOr: "or", ast.BitXor: "xor",
+                         ast.LShift: "shl", ast.RShift: "shr"})
 _CONDITIONS = MappingProxyType({ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "ltu", ast.LtE: "leu", ast.Gt: "gtu", ast.GtE: "geu"})
+_SIGNED_CONDITIONS = MappingProxyType({ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "lts", ast.LtE: "les", ast.Gt: "gts", ast.GtE: "ges"})
 
 
 class _Lower:
     def __init__(self, typed, source):
         self.typed, self.source = typed, source
-        self.function = Function(source.node.name, [], source.ret.width if source.ret else None, [], source.abi,
-                                 _filename=typed.filename, _external=source.external)
+        if source.ret is None:
+            ret_width = None
+        elif source.ret.width == -2:
+            ret_width = tuple(item.width for item in source.ret.items)
+        else:
+            ret_width = source.ret.width
+        self.function = Function(source.node.name, [], ret_width, [], source.abi,
+                                 _filename=typed.filename, _external=source.external, _inline_ops=source.inline_ops,
+                                 _auto_abi=source.auto_abi, _abi_pinned=source.abi_pinned, _inline=source.inline)
         self.locals = {}
         for name, ty in source.params:
             value = self._new(ty.width, name)
@@ -72,13 +81,24 @@ class _Lower:
     def _expr(self, node, expected=None):
         ty = self._type(node, expected)
         if isinstance(node, ast.Constant) or isinstance(node, ast.Name) and node.id in self.typed.constants:
-            return Imm(self._const(node), ty.width)
+            return Imm(self._const(node) & ((1 << ty.width) - 1), ty.width)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and self.source.expressions.get(node.operand) is None:
+            return Imm(self._const(node) & ((1 << ty.width) - 1), ty.width)
         if isinstance(node, ast.Name):
             return self.locals[node.id]
         if isinstance(node, ast.BinOp):
             left = self._expr(node.left, ty)
-            right = self._expr(node.right, ty)
-            return self._emit(_OPS[type(node.op)], (left, right), ty.width, node)
+            op = _OPS[type(node.op)]
+            if isinstance(node.op, (ast.LShift, ast.RShift)):
+                rt = self.source.expressions.get(node.right)
+                right = Imm(self._const(node.right), ty.width) if rt is None else self._expr(node.right)
+                if isinstance(node.op, ast.RShift) and ty.signed:
+                    op = "ashr"
+            else:
+                right = self._expr(node.right, ty)
+                if ty.signed and op in ("div", "mod"):
+                    op = "s" + op
+            return self._emit(op, (left, right), ty.width, node)
         if isinstance(node, ast.UnaryOp):
             return self._emit("not" if isinstance(node.op, ast.Invert) else "neg", (self._expr(node.operand, ty),), ty.width, node)
         if isinstance(node, ast.Subscript):
@@ -99,19 +119,22 @@ class _Lower:
             return dst
         if isinstance(node, ast.Call):
             name = node.func.id
-            if name in ("u8", "u16") or name in self.typed.aliases:
+            if name in ("u8", "u16", "i8", "i16") or name in self.typed.aliases:
                 if node in self.source.conversion_constants:
                     value = self.source.conversion_constants[node]
                     return Imm(value & ((1 << ty.width) - 1), ty.width)
                 arg = node.args[0]
-                if name == "u8" and isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.RShift) and isinstance(arg.right, ast.Constant) and arg.right.value == 8 and self._type(arg.left).width == 16:
+                if name in ("u8", "i8") and isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.RShift) and self.source.expressions.get(arg.right) is None and isinstance(arg.right, ast.Constant) and arg.right.value == 8 and self._type(arg.left).width == 16:
                     return self._emit("hi", (self._expr(arg.left),), 8, node)
-                value = self._expr(arg, ty)
+                src_ty = self._type(arg, ty)
+                value = self._expr(arg, src_ty)
                 if isinstance(value, Imm):
                     return Imm(value.value & ((1 << ty.width) - 1), ty.width)
                 if value.width == ty.width:
                     return value
-                return self._emit("trunc" if ty.width < value.width else "zext", (value,), ty.width, node)
+                if ty.width < value.width:
+                    return self._emit("trunc", (value,), ty.width, node)
+                return self._emit("sext" if src_ty.signed else "zext", (value,), ty.width, node)
             callee = self.typed.functions[name]
             args = tuple(self._expr(arg, desired) for arg, (_, desired) in zip(node.args, callee.params))
             if callee.ret is None:
@@ -133,9 +156,10 @@ class _Lower:
             self._condition(node.operand, no, yes)
             return
         if isinstance(node, ast.Compare):
-            left = self._expr(node.left, self.source.expressions.get(node.comparators[0]) or _Type(8))
-            right = self._expr(node.comparators[0], _Type(left.width))
-            cond = _CONDITIONS[type(node.ops[0])]
+            cmp_ty = self.source.expressions.get(node.left) or self.source.expressions.get(node.comparators[0]) or _Type(8)
+            left = self._expr(node.left, cmp_ty)
+            right = self._expr(node.comparators[0], cmp_ty)
+            cond = (_SIGNED_CONDITIONS if cmp_ty.signed else _CONDITIONS)[type(node.ops[0])]
         else:
             left = self._expr(node, _Type(8))
             right, cond = Imm(0, left.width), "ne"
@@ -157,23 +181,51 @@ class _Lower:
                 self.current = self._block()
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
                 target = node.targets[0] if isinstance(node, ast.Assign) else node.target
-                value = self._expr(node.value, self.source.variables[target.id] if isinstance(target, ast.Name) else _Type(8))
-                self._assign(target, value, node)
+                if isinstance(target, ast.Tuple):
+                    call = node.value
+                    callee = self.typed.functions[call.func.id]
+                    args = tuple(self._expr(arg, desired) for arg, (_, desired) in zip(call.args, callee.params))
+                    outs = []
+                    for elt in target.elts:
+                        if elt.id not in self.locals:
+                            self.locals[elt.id] = self._new(self.source.variables[elt.id].width, elt.id)
+                        outs.append(self.locals[elt.id])
+                    self.current.instrs.append(Instr("call", None, args, {"callee": call.func.id, "outs": tuple(outs), "line": node.lineno}))
+                else:
+                    value = self._expr(node.value, self.source.variables[target.id] if isinstance(target, ast.Name) else _Type(8))
+                    self._assign(target, value, node)
             elif isinstance(node, ast.AugAssign):
                 address = self._address(node.target) if isinstance(node.target, ast.Subscript) else None
+                target_ty = self._type(node.target)
                 left = self._emit("load", (address[1],), 8, node.target, space=address[0]) if address else self._expr(node.target)
-                right = self._expr(node.value, self._type(node.target))
-                value = self._emit(_OPS[type(node.op)], (left, right), left.width, node)
+                op = _OPS[type(node.op)]
+                if isinstance(node.op, (ast.LShift, ast.RShift)):
+                    rt = self.source.expressions.get(node.value)
+                    right = Imm(self._const(node.value), target_ty.width) if rt is None else self._expr(node.value)
+                    if isinstance(node.op, ast.RShift) and target_ty.signed:
+                        op = "ashr"
+                else:
+                    right = self._expr(node.value, target_ty)
+                    if target_ty.signed and op in ("div", "mod"):
+                        op = "s" + op
+                value = self._emit(op, (left, right), left.width, node)
                 if address:
                     self.current.instrs.append(Instr("store", None, (address[1], value), {"space": address[0], "line": node.lineno}))
                 else:
                     self._assign(node.target, value, node)
             elif isinstance(node, ast.Return):
                 if node.value is not None:
-                    value = self._expr(node.value, self.source.ret)
-                    if self.return_value is None:
-                        self.return_value = self._new(self.source.ret.width)
-                    self._copy(self.return_value, value, node)
+                    if isinstance(self.function.ret_width, tuple):
+                        values = tuple(self._expr(elt, item_ty) for elt, item_ty in zip(node.value.elts, self.source.ret.items))
+                        if self.return_value is None:
+                            self.return_value = tuple(self._new(w) for w in self.function.ret_width)
+                        for ret_vreg, val in zip(self.return_value, values):
+                            self._copy(ret_vreg, val, node)
+                    else:
+                        value = self._expr(node.value, self.source.ret)
+                        if self.return_value is None:
+                            self.return_value = self._new(self.source.ret.width)
+                        self._copy(self.return_value, value, node)
                 self.current.term = Instr("jmp", None, (), {"target": None})
                 self.return_jumps.append(self.current.term)
             elif isinstance(node, ast.If):
@@ -207,8 +259,9 @@ class _Lower:
                 if index is None:
                     self._condition(node.test, body, end)
                 else:
+                    ty = self.source.variables[index.name_hint] if index.name_hint in self.source.variables else _Type(index.width)
                     self.current.term = Instr("br", None, (index, stop),
-                                              {"cond": "ltu", "true": body.id, "false": end.id,
+                                              {"cond": "lts" if ty.signed else "ltu", "true": body.id, "false": end.id,
                                                "line": node.lineno})
                 self.loops.append((increment, end))
                 self.current = body
@@ -243,12 +296,16 @@ class _Lower:
             "flags_ok": ast.literal_eval(metadata["flags_ok"]) if "flags_ok" in metadata else False, "line": node.lineno}))
 
     def _run(self):
+        if self.source.external and not self.source.ir_lowerable:
+            self.current.term = Instr("ret", None, ())
+            return self.function
         self._statements(self.source.node.body)
         final_source = self.current
         end = self._block()
         if final_source.term is None:
             final_source.term = Instr("jmp", None, (), {"target": end.id})
-        end.term = Instr("ret", None, (self.return_value,) if self.return_value else ())
+        ret_args = self.return_value if isinstance(self.return_value, tuple) else ((self.return_value,) if self.return_value else ())
+        end.term = Instr("ret", None, ret_args)
         for jump in self.return_jumps:
             jump.meta["target"] = end.id
         return self.function

@@ -169,8 +169,7 @@ class _JobEvents:
             self._local.input = previous
 
     def defer_input_log(self, attempt, notify, record):
-        # A reader can reenter Job methods that produce management Log lines.
-        # Dispatch their listeners when the actual event lock is released.
+        # Ref: ADR-0001 — defer reentrant listener dispatch until _events_lock releases
         if self.input_attempt() is attempt and self._lock._is_owned():
             self._local.input[2].append((notify, record))
             return True
@@ -238,7 +237,7 @@ class _JobAttemptLifecycle:
         )
         if output_error and a.output_error is None:
             a.output_error = error
-        # Observers capture under the data lock without waiting for the event lock.
+        # Ref: ADR-0001 — capture under _lock without waiting for _events_lock
         with self._lock:
             a.error_count += 1
             a.errors.append(error)
@@ -306,7 +305,7 @@ class _JobAttemptLifecycle:
                 self._seal_attempt(a)
 
     def _seal_attempt(self, a, *, persist=False):
-        # Callers hold the event lock. All attempt writes precede this gate.
+        # Ref: ADR-0001 — caller holds _events_lock before finalize gate
         if a.finalized:
             return
         a.sink.seal()

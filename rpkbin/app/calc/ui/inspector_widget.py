@@ -74,7 +74,6 @@ class _ValueFieldCard(QFrame):
         v_layout.setContentsMargins(8, 4, 8, 4)
         v_layout.setSpacing(2)
 
-        # Top row: Label + optional Pin icon + Copy icon
         top_row = self._top_row = QHBoxLayout()
         top_row.setContentsMargins(0, 0, 0, 0)
         top_row.setSpacing(4)
@@ -108,7 +107,6 @@ class _ValueFieldCard(QFrame):
 
         v_layout.addLayout(top_row)
 
-        # Value input
         self.edit = QLineEdit(self)
         self.edit.setMinimumWidth(0)
         self.edit.setReadOnly(read_only)
@@ -296,7 +294,6 @@ class VariableInspectorWidget(QFrame):
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
-        # ── 1. Panel Header Bar ───────────────────────────────────────────
         header = self.header_widget = QFrame(self)
         header.setObjectName("PanelHeader")
         h_layout = self._header_layout = QGridLayout(header)
@@ -323,7 +320,6 @@ class VariableInspectorWidget(QFrame):
         self.status_badge.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         set_role(self.status_badge, "status")
 
-        # List View vs Grid View monochrome icon buttons
         self.list_mode_btn = QToolButton(header)
         self.list_mode_btn.setCheckable(True)
         self.list_mode_btn.setIcon(make_icon("list_view", self.palette.text_secondary))
@@ -348,7 +344,6 @@ class VariableInspectorWidget(QFrame):
 
         main_layout.addWidget(header)
 
-        # ── 2. Body Container (Scrollable if window is small) ─────────────
         body_scroll = self.body_scroll = QScrollArea(self)
         body_scroll.setWidgetResizable(True)
         body_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -407,14 +402,12 @@ class VariableInspectorWidget(QFrame):
         body_layout.addWidget(self.meta_info_lbl)
         self.fmt_edit.textEdited.connect(self._begin_conversion_edit)
 
-        # Inline error label (hidden when no error)
         self.error_lbl = QLabel("", self.body_widget)
         set_role(self.error_lbl, "error")
         self.error_lbl.setWordWrap(True)
         self.error_lbl.setVisible(False)
         body_layout.addWidget(self.error_lbl)
 
-        # 5 Value Cards (arranged in List or 2-column Grid)
         lang = controller.config.language
         self.card_real = _ValueFieldCard(
             "real", tr("lbl_real_value", lang, keep_english_terms=self.controller.config.keep_english_terms), controller, pin_key="real"
@@ -457,7 +450,6 @@ class VariableInspectorWidget(QFrame):
         self.native_bits_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         body_layout.addWidget(self.native_bits_label)
 
-        # ── 3. Hardware bits, grouped in fours at the available width ────
         bit_header = QHBoxLayout()
         bit_header.setSpacing(6)
         self.bit_title_lbl = QLabel("Bits (MSB → LSB)", self.body_widget)
@@ -784,7 +776,6 @@ class VariableInspectorWidget(QFrame):
         self.list_mode_btn.setChecked(is_list)
         self.grid_mode_btn.setChecked(not is_list)
 
-        # Remove cards from grid without deleting
         while self.cards_grid.count():
             self.cards_grid.takeAt(0)
 
@@ -797,7 +788,6 @@ class VariableInspectorWidget(QFrame):
             for r_idx, card in enumerate(self._cards):
                 self.cards_grid.addWidget(card, r_idx, 0, 1, 2)
         else:
-            # 2-column compact Grid layout
             self.cards_grid.addWidget(self.card_real, 0, 0)
             self.cards_grid.addWidget(self.card_hex, 0, 1)
             self.cards_grid.addWidget(self.card_s2, 1, 0)
@@ -1117,7 +1107,6 @@ class VariableInspectorWidget(QFrame):
 
         self._update_fxp_metadata(snap)
 
-        # Status badge semantic styling
         self.status_badge.setText(self._diagnostic_text(snap))
         self.status_badge.setProperty("statusKind", snap.status_kind if snap.status_kind in
                                      ("saturated", "quant_err", "exact") else "untracked")

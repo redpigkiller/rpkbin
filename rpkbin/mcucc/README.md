@@ -4,7 +4,7 @@ mcucc 把受限 Python 函式編譯成指定目標的組語。用途是寫少量
 
 ## 安裝與準備
 
-使用 Python 3.12。在 MyPkg 工作樹根目錄執行 `python -m pip install -e .`。安裝結束碼為 0 時，同一個 Python 環境應能匯入 `rpkbin.mcucc`。內附的驗證範例也使用同一個套件發行的 `rpkbin.isasim`。
+使用 Python 3.11 以上。在專案根目錄執行 `python -m pip install -e .`。安裝結束碼為 0 時，同一個 Python 環境應能匯入 `rpkbin.mcucc`。內附的驗證範例也使用同一個套件發行的 `rpkbin.isasim`。
 
 下方命令從 `rpkbin/mcucc` 目錄執行。若在另一個工作目錄操作，先把 [examples 內的檔案](examples/README.md) 放進當地的 `examples` 子目錄。雙檔都是 UTF-8 Python 文字，命令可直接讀取原本的 `.py.txt` 檔名。
 
@@ -77,7 +77,7 @@ add2: verified
 | `compile` | 來源檔路徑、`--target`、`--spill-pool` | `--no-comments` 關閉函式標頭註解，`-o` 指定輸出檔，省略時組語寫 stdout。`--report` 另將 JSON 寫 stderr。 |
 | `verify` | 來源檔路徑、`--target`、`--spill-pool`、`--window` | `--inputs N` 預設 120，N 須為正整數。`--seed S` 預設 0。帶有 `@extern` 的呼叫需要 `STUBS`。 |
 
-兩個編譯相關子命令都接受 `--park-depth N` 與 `--park-policy smallest`、`stack_first` 或 `slot_first`。pool 格式為 `SPACE:LO-HI`，含首尾位址，數值接受十進位或 `0x` 十六進位。只指定一個資料空間。
+兩個編譯相關子命令都接受 `--park-depth N` 與 `--park-policy smallest`、`stack_first` 或 `slot_first`，以及 `--pool-overlay`、`--split-live-ranges` 與可重複的 `--disable-form NAME`（比對 `Form.id` 或 `Form.op`，名稱不存在時為 `ConfigError`）。`compile` 另有 `--source-lines`。`probe-flags`、`superopt`、`synth` 需要 `SIM`，用於推斷旗標語意、搜尋短指令序列與合成改寫規則。pool 格式為 `SPACE:LO-HI`，含首尾位址，數值接受十進位或 `0x` 十六進位。只指定一個資料空間。
 
 `--window 256` 從 0 初始化每個資料空間的前 256 cells。整數只界定初始化範圍，參考執行實際觸及的其他 cell 也會納入比對，spill pool 除外。`--window data:0x300-0x5ff` 是適用於**具備該位址範圍的目標**的具名窗口寫法，含首尾；每個具名窗口至少 512 cells，可為不同空間重複指定，不能和整數形式混用。具名窗口的指標引數取樣在下半部，必須與 pool 分開，程式的衍生位址也須有足夠空間。[取樣與檢查界線](doc/guarantees.md)
 
@@ -89,7 +89,7 @@ add2: verified
 
 | 匯入位置 | 簽名及結果 |
 |---|---|
-| `rpkbin.mcucc` | `CompileConfig(spill_pool, comments, *, park_depth=0, park_policy="smallest")`。前兩項必填。 |
+| `rpkbin.mcucc` | `CompileConfig(spill_pool, comments, *, park_depth=0, park_policy="smallest", source_lines=False, apply_rewrites=True, pool_overlay=False, split_live_ranges=False, disabled_forms=())`。前兩項必填。 |
 | `rpkbin.mcucc` | `compile_source(source, target, config, filename="<source>")` 讀取字串，`compile_file(path, target, config)` 讀取 UTF-8 檔案。兩者回傳 `CompileResult`。 |
 | `rpkbin.mcucc.target` | `load_target(path)` 取 `TARGET`。`load_target_file(path)` 回傳 `(target, sim, stubs)`，後兩項省略時為 `None`。Target 檔會以 Python 執行，只載入可信檔案。 |
 | `rpkbin.mcucc.assemble` | `assemble(result, target, origin)`。指定非負起始位址，回傳 `Program`，含 `cells`（位址到 cell）、`symbols`（符號到位址）、`sizes`（函式名稱到 bytes）。需要可編碼的指令和可解析的符號。 |
@@ -157,4 +157,4 @@ print([program.cells[address] for address in sorted(program.cells)])
 - 由 AI 整合到另一個專案。[AI 操作指南](AI-GUIDE.md)
 - 查目前 beta 的變更。[變更紀錄](CHANGELOG.md)
 
-支援的語言限於 8／16 位元無號資料、固定寬度的指標與受限控制流程。目標若缺少可配對的指令會得到診斷。位元組成本是選擇合法輸出的依據，沒有全域最小的承諾。遞迴、動態物件、連結任意外部機器碼及機器驗證內嵌組語均有範圍限制。
+支援的語言限於 8／16 位元無號與有號整數（`u8`、`u16`、`i8`、`i16`）、固定寬度的指標與受限控制流程。目標若缺少可配對的指令會得到診斷。位元組成本是選擇合法輸出的依據，沒有全域最小的承諾。遞迴、動態物件、連結任意外部機器碼及機器驗證內嵌組語均有範圍限制。

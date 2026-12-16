@@ -37,8 +37,7 @@ def _copy_value(value):
     if isinstance(value, apy.APyFloat):
         return apy.APyFloat.from_bits(value.to_bits(), exp_bits=value.exp_bits,
                                      man_bits=value.man_bits, bias=value.bias)
-    # APyTypes' deepcopy protocol returns its base C++ class, losing subclass
-    # provenance. The calculator's copy() explicitly preserves that metadata.
+    # Ref: ADR-0007 — use APyFixed.copy() because deepcopy drops subclass provenance
     return value.copy() if isinstance(value, apy.APyFixed) else copy.deepcopy(value)
 
 

@@ -8,7 +8,7 @@ CLI 的參數或 mcucc 診斷走 stderr，前綴是 `error: `，結束碼為 2�
 |---|---|---|---|---|
 | first-width | `first integer assignment needs a type annotation` | SourceError | 新變數首次以裸整數指定，例如 `value = 1`。 | 改為 `value: u8 = 1` 或使用適合資料的寬度。 |
 | statement | `Try: unsupported statement` | SourceError | 來源出現 `try/except`。 | 用 `if` 檢查條件，以定寬值回傳錯誤狀態。 |
-| operation | `BinOp: unsupported expression or operation` | SourceError | 函式內的 `a * b` 超出運算子集合。 | 若乘數是二的冪且位移在範圍內，可用常數位移；否則以合法運算重寫或呼叫外部函式。 |
+| operation | `BinOp: unsupported expression or operation` | SourceError | 目標沒有該運算的原生 form 或 `libcalls` 宣告（例如 small 範例的 `a * b`），或來源用了 `**`。訊息可附 `'mul' at width 8` 之類的後綴。 | 目標確有乘法或子常式時，補 form 或在 `libcalls` 宣告；乘數是二的冪可用位移；否則以合法運算重寫或呼叫外部函式。 |
 | recursive | `recursive call graph` | SourceError | 函式直接或間接呼叫自己。 | 移除呼叫環，使用明確迴圈。 |
 | target-width | `target.cell_bits: 16; expected 8` | TargetError | Target 的 cell 寬度與編譯器模型不合。 | 確認硬體資料單位。只有在可如實描述成 8 位元 cell 時才改宣告。 |
 | address-kind | `target.forms['read_cell'].operands.m: R(name='m', cls='byte'); expected M address operand` | TargetError | 直接載入把暫存器運算元宣告為位址。 | 查訊息的 form id 和綁到 `a` 的位址。直接載入／儲存使用 `M`，間接載入／儲存使用 `P`。 |
@@ -22,7 +22,7 @@ CLI 的參數或 mcucc 診斷走 stderr，前綴是 `error: `，結束碼為 2�
 | encoder-length | `form 'ret': encode length/cells disagree with form (expected 1, got 0)` | TargetError | 編譯的編碼長度檢查發現回傳 form 宣告 1 byte，encoder 卻回傳空序列。 | 停用該輸出，先比對宣告、回呼與硬體編碼。若在正確的回呼下仍能重現，提交最小案例。 |
 | forms-failure | `encoded cells (); expected length 1 and in-range cells` | CLI 1 | 上例的回呼錯誤由 form 檢查列為失敗。 | 修正宣告或 encoder 後重新執行檢查。 |
 
-若 `AllocationError` 帶有 `[private-pool mode]`，表示私有槽重試仍失敗。若 `verify` 列出 `unsupported:`、`unverified: asm` 或 `unverified: no SIM`，該函式沒有機器層的通過證據，即使 CLI 結束碼為 0。
+若 `AllocationError` 帶有 `[private-pool mode]`，表示私有槽重試仍失敗。有號整數除法／取餘若目標未在 `libcalls` 宣告 `("sdiv", w)`／`("smod", w)`，編譯與前端檢查會回報 `UnsupportedError`；`disabled_forms`／`--disable-form` 若傳入目標不存在的形式 id 或 op，則回報 `ConfigError`。若 `verify` 列出 `unsupported:`、`unverified: asm` 或 `unverified: no SIM`，該函式沒有機器層的通過證據，即使 CLI 結束碼為 0。
 
 ## 回報有問題的輸出
 

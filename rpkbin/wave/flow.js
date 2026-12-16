@@ -363,7 +363,7 @@ const FlowWorkspace = (() => {
     status.textContent='Copy unavailable.';
     if(document.activeElement===focused){
       field.focus();
-      field.select();
+      field.select(); /* x11-allow-select: explicit copy fallback */
     }
   }
   function renderDetails() {

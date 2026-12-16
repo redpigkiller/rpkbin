@@ -49,9 +49,7 @@ class CalcMainWindow(QMainWindow):
 
     def __init__(self, controller: CalcController | None = None, *, embedded: bool = False) -> None:
         super().__init__()
-        # Qt's Windows 11 style can paint identical checked/unchecked indicators
-        # when combined with our palette/QSS. Use Qt's portable built-in style
-        # so preference state remains visible (also covered by pixel tests).
+        # Ref: ADR-0008 — force Qt Fusion style for visible checkboxes on Windows 11
         app = QApplication.instance()
         if app is not None and app.style().objectName().casefold() != "fusion":
             app.setStyle("Fusion")
@@ -74,7 +72,6 @@ class CalcMainWindow(QMainWindow):
         root_layout.setContentsMargins(8, 6, 8, 8)
         root_layout.setSpacing(6)
 
-        # ── Top Application Bar ───────────────────────────────────────────
         top_bar = QFrame(central)
         top_bar.setObjectName("PanelHeader")
         tb_layout = QHBoxLayout(top_bar)
@@ -128,10 +125,8 @@ class CalcMainWindow(QMainWindow):
 
         root_layout.addWidget(top_bar)
 
-        # ── Main Horizontal Splitter (Left: Command/Matrix Tabs | Right: Workspace + Inspector) ──
         self.h_splitter = PanelSplitter(Qt.Orientation.Horizontal, central)
 
-        # Left Pane: Tabbed Command Window + Matrix Variable Editors
         self.left_tabs = QTabWidget(self.h_splitter)
         self.left_tabs.setTabsClosable(True)
         self.left_tabs.tabCloseRequested.connect(self._on_tab_close_requested)
@@ -141,7 +136,6 @@ class CalcMainWindow(QMainWindow):
             self.console_widget,
             tr("command_window", self.controller.config.language, keep_english_terms=self.controller.config.keep_english_terms),
         )
-        # Hide the close button on Tab 0 (Command Window is permanent)
         self.left_tabs.tabBar().setTabButton(
             0, QTabBar.ButtonPosition.RightSide, None
         )
@@ -149,7 +143,6 @@ class CalcMainWindow(QMainWindow):
             0, QTabBar.ButtonPosition.LeftSide, None
         )
 
-        # Right Pane: Vertical Splitter (Top: Workspace | Bottom: Variable Inspector)
         self.v_splitter = PanelSplitter(Qt.Orientation.Vertical, self.h_splitter)
 
         self.workspace_widget = WorkspaceWidget(
@@ -180,7 +173,6 @@ class CalcMainWindow(QMainWindow):
         root_layout.addWidget(self.h_splitter, 1)
         self.setCentralWidget(central)
 
-        # Connect Controller Signals
         self.controller.matrix_tab_requested.connect(self._open_or_focus_matrix_tab)
         self.controller.matrix_updated.connect(self._on_matrix_updated)
         self.controller.workspace_changed.connect(self._prune_deleted_matrix_tabs)

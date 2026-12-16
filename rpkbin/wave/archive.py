@@ -705,7 +705,7 @@ class RunArchive(_ArchiveReaderQueries, _ArchiveFlowQueries, _ArchiveChartQuerie
                 self._fail(exc)
 
     def _fail(self, exc):
-        # Sticky and independent of monitor verdict, including diagnostic eviction.
+        # Ref: ADR-0004 — archive.error is sticky and independent of monitor verdict
         if self.error is None:
             self.error = dict(message=f"{type(exc).__name__}: {exc}", path=str(self.path))
         if self._writer:
@@ -791,8 +791,7 @@ class RunArchive(_ArchiveReaderQueries, _ArchiveFlowQueries, _ArchiveChartQuerie
         return self._append_source_batch(attempt_id, (), (publication,))
 
     def _write_file_batch(self, attempt_id, records, publications, interrupted):
-        # Defer commits until raw and Flow have both been staged. A Ctrl+C
-        # inside SQLite can then roll back just this batch and retry it.
+        # Ref: ADR-0004 — defer commit until raw + Flow stage for atomic Ctrl+C rollback
         with self.record_batch(interrupted=interrupted):
             if self.error or self._closed:
                 return False

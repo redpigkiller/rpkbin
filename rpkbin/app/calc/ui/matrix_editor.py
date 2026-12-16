@@ -155,8 +155,7 @@ class MatrixEditorPage(QFrame):
         layout.setContentsMargins(6, 6, 6, 6)
         toolbar = QFrame(self)
         toolbar.setObjectName("PanelHeader")
-        # A wide child layout must not prevent the parent from shrinking far
-        # enough to trigger its narrow layout on the next resize event.
+        # Ref: ADR-0008 — allow wide toolbar to shrink into narrow layout
         toolbar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         toolbar_layout = QGridLayout(toolbar)
         self._toolbar_layout = toolbar_layout
@@ -308,8 +307,7 @@ class MatrixEditorPage(QFrame):
         # Use final font/control metrics rather than a fixed font or zoom cutoff.
         required_width = 2 * max(mode_width, format_width, action_width) + 24
         wide = self.width() >= required_width
-        # Ignored policy would allocate zero layout width even when the widget
-        # enforces a minimum, causing the next input to overlap the label.
+        # Ref: ADR-0008 — avoid Ignored policy on min-width labels to prevent overlap
         self.fmt_lbl.setMinimumWidth(label_width if wide else 0)
         if wide != self._toolbar_wide:
             self._toolbar_wide = wide

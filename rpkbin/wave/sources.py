@@ -293,8 +293,7 @@ class _Reader:
         return False
 
     def _line_ends(self, data, state, start, previous_cr, *, newline_final, decoder_final=False):
-        # UTF-8 and the supported single-byte encodings use ASCII newline bytes.
-        # Other codecs need a decoder to recover exact byte boundaries.
+        # Ref: ADR-0005 — ASCII newline fast path for UTF-8/single-byte codecs only
         if self.job.encoding in _END_CODECS:
             pairs_previous_cr = previous_cr is not None and data.startswith(b"\n")
             if previous_cr is not None and not pairs_previous_cr and (data or newline_final):
@@ -413,8 +412,7 @@ def _stop_on_interrupt(stop):
 
 
 def _open_windows(path):
-    # CRT open does not share delete access, so a producer cannot rename its
-    # Log while we drain the old handle. Use the OS sharing flags explicitly.
+    # Ref: ADR-0005 — Win32 delete-sharing flags allow producer log rename
     import ctypes
     from ctypes import wintypes
     import msvcrt
@@ -752,9 +750,7 @@ class TailSource(FileSource):
                         fingerprint = (fingerprint + data)[-_FINGERPRINT_BYTES:]
                         continue
                     if replaced:
-                        # Drain the known old tail before reading the new file.
-                        # Keep its decoder and handle through the grace period
-                        # to collect later writes from a producer's old fd.
+                        # Ref: ADR-0005 — drain old tail and retain handle through rotation grace period
                         if old_eof or rotation_limit is not None:
                             old_reader = reader
                             if self.final_offset is None:
@@ -767,8 +763,7 @@ class TailSource(FileSource):
                             rotation_deadline = rotation_limit = None
                             old_eof = False
                             if self.final_offset is not None:
-                                # A numeric endpoint belongs to the original generation.
-                                # Drain its handle, then finish without applying it to the replacement.
+                                # Ref: ADR-0005 — numeric endpoint applies only to original file generation
                                 finish_after_rotation = True
                                 continue
                             reader.next_generation(truncated=False)

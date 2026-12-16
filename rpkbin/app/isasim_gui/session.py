@@ -1540,7 +1540,6 @@ class DebugSession:
         eff_fv = self._client_files_version if files_version is None else files_version
         send_files = include_files and (eff_fv is None or eff_fv != self._files_version)
 
-        # Files and lines (built from precomputed static templates only when needed)
         files_data: dict[str, list[dict[str, Any]]] | None = None
         if send_files:
             files_data = {}
@@ -1561,7 +1560,6 @@ class DebugSession:
                     )
                 files_data[fname] = rows
 
-        # Registers
         changed_regs = self._changed_regs
         changed_fields = self._changed_fields
         mem_writes = self._changed_mem
@@ -1608,7 +1606,6 @@ class DebugSession:
                 }
             )
 
-        # Memory
         spaces = list(program.spaces.keys())
         cur_space = self._resolve_memory_space()
         self._memory_space = cur_space
@@ -1800,7 +1797,6 @@ class DebugSession:
                 )
         self._last_rendered_dev_cells = new_rendered_dev
 
-        # Register aliases
         aliases_data = []
         for alias, target in program.aliases.items():
             abits = self._register_bits(target)
@@ -1814,7 +1810,6 @@ class DebugSession:
                 }
             )
 
-        # Memory aliases
         mem_aliases_data = []
         sim_mem_aliases = self.sim.mem_aliases
         if sim_mem_aliases:
@@ -1859,7 +1854,6 @@ class DebugSession:
                     ma_item["device"] = True
                 mem_aliases_data.append(ma_item)
 
-        # Trace (last 30 events, newest first)
         trace = []
         for ev in reversed(program.events):
             changes = []

@@ -39,7 +39,7 @@ CREATE TABLE chart_overflow(
 """
 
 _MAX_SIGNALS = 4096
-_SEQ_CHUNK = 500  # stays below SQLite's historical 999 bound-variable limit
+_SEQ_CHUNK = 500  # Ref: ADR-0004 — below SQLite 999 bound-variable limit
 _MISSING = object()
 _MALFORMED_PREFIX = "\x00malformed:"
 _LONG_META_FIELDS = ("type", "bits", "frac_bits", "signed", "radix", "unit", "label")

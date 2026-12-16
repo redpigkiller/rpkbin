@@ -402,8 +402,7 @@ class WaveWorkspace:
 
         def capture(jobs):
             nonlocal readers, watchers
-            # The core already holds _cond. Capture references only, then
-            # inspect task activity after the core releases its locks.
+            # Ref: ADR-0001 — capture task refs under _cond; inspect activity after release
             readers, watchers = self._source_roster()
             if capture_preferences is not None:
                 capture_preferences(jobs)
@@ -559,7 +558,6 @@ class WaveWorkspace:
                         self._save_attempt(job, job._attempt, flush=True)
             return receipt
 
-    # The workspace exposes the core controls used by Wave clients.
     _CORE_OPERATIONS = frozenset((
         "jobs", "removed_jobs", "paused", "ready", "max_workers", "max_history", "scheduling_mode",
         "get_job", "pause", "stop_all", "control", "rerun", "set_priority",

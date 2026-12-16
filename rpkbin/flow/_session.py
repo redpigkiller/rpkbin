@@ -695,8 +695,7 @@ class FlowSession:
         self._publication_ready.notify_all()
 
     def _seal(self, *, incomplete=False):
-        # The collector owns its writer scope. Resolve audited actions before
-        # closing publication, even if a callback has not handed back a receipt.
+        # Ref: ADR-0003 — resolve audited actions before closing collector writer scope
         with self._publication_lock:
             if self._sealed:
                 return
@@ -722,7 +721,7 @@ class FlowSession:
         requested = kind == "action" and data.get("phase") == "requested"
         while True:
             if requested:
-                # Never wait for a staged input while holding the source event lock.
+                # Ref: ADR-0003 — never wait for staged input while holding source event lock
                 with self._publication_lock:
                     self._wait_input()
             with self._write_scope(), self._publication_lock:
@@ -733,7 +732,7 @@ class FlowSession:
                 if requested and self._input_pending:
                     continue
                 publication = self._prepare_publication(step, kind, data, evidence)
-                # Sequence assignment and persistence share the writer order.
+                # Ref: ADR-0003 — sequence assignment and persistence share writer order
                 if self._publish:
                     try:
                         self._publish(deepcopy(publication))
@@ -765,8 +764,7 @@ class FlowSession:
             step.record_evidence = deepcopy(evidence)
             self._records.append(publication)
         elif kind == "report":
-            # Histories and per-name projections belong to the disk archive.
-            # Unique names must not grow an unbounded in-memory report map.
+            # Ref: ADR-0003 — keep report histories on disk; bound in-memory report map
             step.report_count += 1
             self._records.append(publication)
         elif kind == "issue":
@@ -1137,8 +1135,7 @@ class FlowSession:
         return "PASS" if "PASS" in values else "N/A"
 
     def _update_result(self):
-        # Aggregation is computation and therefore belongs to the input cycle,
-        # never to a GUI read of snapshot().
+        # Ref: ADR-0003 — run aggregation in input cycle, never inside GUI snapshot()
         if self._sealed:
             return
         values = self._analyzer_summaries() if callable(self.flow.result) else [

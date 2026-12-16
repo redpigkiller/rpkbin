@@ -294,7 +294,7 @@ class DebuggerRequestHandler(BaseHTTPRequestHandler):
         return int(length)
 
     def _discard_rejected_body(self) -> None:
-        # Closing with unread request bytes can abort the 403 response on Windows.
+        # Ref: ADR-0006 — drain unread request bytes before 403 on Windows
         try:
             remaining = self._body_length()
         except ValueError:

@@ -93,8 +93,7 @@ if os.name == "nt":
 
 def _nonblocking_input(fd: int) -> None:
     if os.name == "nt":
-        # Equivalent to os.set_blocking on Windows pipes (Python >= 3.12),
-        # using the same native operation for the supported Python 3.11 too.
+        # Ref: ADR-0002 — native PIPE_NOWAIT on Windows pipes for Python 3.11+ parity
         import msvcrt
 
         mode = wintypes.DWORD(1)  # PIPE_NOWAIT
@@ -286,8 +285,7 @@ class ProcessHandle:
             _nonblocking_input(self._proc.stdin.fileno())
 
     def _start_windows(self, options: dict) -> None:
-        # Assign a gated launcher before it can create any descendants. Popen
-        # alone cannot atomically assign a Job Object to an already-running child.
+        # Ref: ADR-0002 — gated launcher assigns Win32 Job Object atomically before descendants
         containment = _WindowsJob()
         args = [
             sys.executable,
@@ -301,8 +299,7 @@ class ProcessHandle:
         proc = None
         stdin_r, stdin_w = os.pipe()
         try:
-            # Set non-blocking mode on the write end before spawning so
-            # SetNamedPipeHandleState cannot race with an outstanding child read.
+            # Ref: ADR-0002 — set non-blocking stdin pipe before spawn to avoid race
             _nonblocking_input(stdin_w)
             launcher_options = dict(options, env=None)
             proc = subprocess.Popen(
@@ -370,9 +367,7 @@ class ProcessHandle:
             _nonblocking_input(master)
             wake_r, wake_w = os.pipe()
             _nonblocking_input(wake_r)
-            # The target environment travels over env_r; status_w is closed by
-            # the kernel when the launcher's exec succeeds (EOF), otherwise the
-            # launcher reports the exec OSError there.
+            # Ref: ADR-0002 — target env via env_r; status_w close-on-exec reports exec errors
             env_r, env_w = os.pipe()
             status_r, status_w = os.pipe()
             args = [
@@ -555,16 +550,13 @@ class ProcessHandle:
             if self._closed:
                 raise BrokenPipeError("Process input was closed")
             try:
-                # The Windows CRT can reject a request larger than the
-                # available pipe buffer without writing any prefix.
+                # Ref: ADR-0002 — chunk Windows stdin writes to 4096 B for CRT pipe buffer
                 chunk = data[:4096] if os.name == "nt" else data
                 written = os.write(fd, chunk)
             except BlockingIOError:
                 written = 0
             except OSError as exc:
-                # PIPE_NOWAIT reports ERROR_NO_DATA for a full pipe; older
-                # Windows CRT/Python versions expose it as ENOSPC instead.
-                # This fd is an input pipe, not a filesystem write.
+                # Ref: ADR-0002 — treat Windows PIPE_NOWAIT ERROR_NO_DATA/ENOSPC as full pipe
                 if os.name == "nt" and (
                     getattr(exc, "winerror", None) == 232 or exc.errno == errno.ENOSPC
                 ):
@@ -586,8 +578,7 @@ class ProcessHandle:
         if os.name == "posix":
             os.killpg(proc.pid, sig)
         else:
-            # Windows only has a few native signal operations. Never emulate a
-            # signal by writing a control character into a pipe.
+            # Ref: ADR-0002 — use native Windows signals only; never write control chars to pipe
             if sig != signal.CTRL_BREAK_EVENT:
                 raise ValueError(
                     "Windows transport supports CTRL_BREAK_EVENT; use kill for the tree"
@@ -701,8 +692,7 @@ def _read_exact(fd: int, size: int) -> bytes:
 
 def _windows_launch() -> int:
     """Wait for containment, then run in the launcher's console process group."""
-    # CTRL_BREAK must reach the command, while its supervising launcher keeps
-    # waiting and returns the command's exit code rather than exiting early.
+    # Ref: ADR-0002 — launcher ignores SIGBREAK so CTRL_BREAK reaches child command
     signal.signal(signal.SIGBREAK, lambda *_: None)
     stdin_fd = sys.stdin.fileno()
     try:

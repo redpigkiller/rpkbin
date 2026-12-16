@@ -865,6 +865,16 @@ def test_isa_hash_changes_for_every_new_declaration_field():
     assert build(dialect={"source_encodings": ("utf-8-sig", "cp950")}) != base
     assert build(dialect={"endian": "little"}) != base
     assert build(dialect={"case_sensitive_names": False}) != base
+    assert build(dialect={"noop_directives": ("section",)}) != base
+    assert build(dialect={"undefined_if_as_zero": True}) != base
+    # Default new fields keep legacy dialect hashes identical.
+    assert build(dialect={"suffix_radix": True}) == build(
+        dialect={
+            "suffix_radix": True,
+            "noop_directives": (),
+            "undefined_if_as_zero": False,
+        }
+    )
 
 
 def test_alpha_leading_hex_and_single_quoted_db_strings(tmp_path):
@@ -1155,3 +1165,533 @@ def test_mnemonic_bucket_and_decode_decision_tree():
     sim.reset()
     sim.load_cells("prog", {0: 0b111110_111111})
     assert sim.step().stop_reason == "undefined_opcode"
+
+
+def test_noop_directives_whitelist_fail_closed_and_cache(tmp_path):
+    # Normalization and validation
+    d1 = isa.AssemblerDialect(noop_directives=[".SECTION", "Public"])
+    d2 = isa.AssemblerDialect(noop_directives=("section", "public"))
+    assert d1.noop_directives == ("section", "public")
+    assert d1 == d2
+
+    for bad in (
+        "section",
+        ("bad name",),
+        ("..double",),
+        ("123bad",),
+        ("",),
+        (".section", "SECTION"),
+        ("org",),
+        (".db",),
+        (".if",),
+        ("include",),
+        ("equ",),
+        (".set",),
+    ):
+        with pytest.raises(isa.MCUDefinitionError):
+            isa.AssemblerDialect(noop_directives=bad)  # type: ignore[arg-type]  # reason: negative validation test for invalid noop_directives input
+
+    mcu = _base_mcu(size=64)
+    mcu.dialect(noop_directives=(".SECTION", "public", "end"))
+
+    @mcu.instr("0001 iiii", syntax="ADD {i}", cycles=1)
+    def add(st, i):
+        st.reg["v"] += i
+
+    @mcu.instr("1111 0000", syntax="HLT", cycles=1)
+    def hlt(st):
+        st.halt("done")
+
+    inc = tmp_path / "part.inc"
+    inc.write_text(".section rodata\nADD 2\n.public helper\n", encoding="utf-8")
+
+    src = (
+        '.SECTION code, "ax"\n'
+        ".public main\n"
+        "main: .section inner ; trailing comment\n"
+        "ADD 1\n"
+        '.include "part.inc"\n'
+        ".end\n"
+        "HLT\n"
+    )
+    img = isa.assemble(
+        mcu, src, filename=str(tmp_path / "main.asm"), include_paths=[tmp_path]
+    )
+    assert img.cells == {0: 0x11, 1: 0x12, 2: 0xF0}
+    assert img.symbols == {"main": 0}
+    # Original line numbers preserved across skipped noop directives and includes
+    assert [(r.addr, r.file, r.line) for r in img.records()] == [
+        (0, str(tmp_path / "main.asm"), 4),
+        (1, "part.inc", 2),
+        (2, str(tmp_path / "main.asm"), 7),
+    ]
+
+    bundle = tmp_path / "noop.isa.json"
+    img.save(bundle)
+    inc.unlink()
+    loaded = isa.Assembly.load(mcu, bundle)
+    assert loaded.cells == img.cells
+
+    # Non-whitelisted unknown directives and dotless directives (when disabled) still fail closed
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*unknown directive"):
+        isa.assemble(mcu, ".bogus foo\nHLT", filename="bad.asm")
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*found 0"):
+        isa.assemble(mcu, "section code\nHLT", filename="bad.asm")
+
+    # Dotless noop directives enabled only when allow_dotless_directives=True
+    mcu.dialect(allow_dotless_directives=True, noop_directives=("section", "public"))
+    img_dotless = isa.assemble(
+        mcu,
+        "SECTION code\n.public main\nsection: ADD 3\npublic EQU 4\nADD public\nHLT\n",
+        filename="dotless.asm",
+    )
+    assert img_dotless.cells == {0: 0x13, 1: 0x14, 2: 0xF0}
+    assert img_dotless.symbols == {"section": 0}
+    assert img_dotless.constants == {"public": 4}
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*unknown directive"):
+        isa.assemble(mcu, ".other foo\nHLT", filename="bad.asm")
+
+    # Cache invalidation & ISA hash change when mutating dialect.noop_directives
+    prev_hash = img_dotless._isa_hash
+    mcu.dialect(allow_dotless_directives=True, noop_directives=("section",))
+    img_changed = isa.assemble(mcu, "SECTION code\nHLT\n")
+    assert img_changed._isa_hash != prev_hash
+    with pytest.raises(isa.AssemblyError, match="unknown directive"):
+        isa.assemble(mcu, ".public main\nHLT\n")
+
+
+def test_undefined_if_as_zero_strict_scope_and_bundle_roundtrip(tmp_path):
+    with pytest.raises(isa.MCUDefinitionError):
+        isa.AssemblerDialect(undefined_if_as_zero=1)  # type: ignore[arg-type]  # reason: negative validation test for non-bool undefined_if_as_zero
+
+    mcu = _base_mcu(size=64)
+
+    @mcu.instr("0001 iiii", syntax="ADD {i}", cycles=1)
+    def add(st, i):
+        st.reg["v"] += i
+
+    @mcu.instr("1111 0000", syntax="HLT", cycles=1)
+    def hlt(st):
+        st.halt("done")
+
+    cond_src = (
+        ".if MISSING\n"
+        "ADD 1\n"
+        ".elif OTHER_MISSING\n"
+        "ADD 2\n"
+        ".elsif !UNDEF_A && UNDEF_B == 0 && low(UNDEF_C) == 0\n"
+        "ADD 3\n"
+        ".elseif 1\n"
+        "ADD 4\n"
+        ".endif\n"
+        ".ifdef UNDEF_D\n"
+        "ADD 5\n"
+        ".endif\n"
+        ".ifndef UNDEF_D\n"
+        "ADD 6\n"
+        ".endif\n"
+        ".if defined(UNDEF_D)\n"
+        "ADD 7\n"
+        ".endif\n"
+        ".if !defined(UNDEF_D) && (UNDEF_D + 2 == 2)\n"
+        "ADD 8\n"
+        ".endif\n"
+        "HLT\n"
+    )
+
+    # Disabled by default: fails closed
+    with pytest.raises(isa.AssemblyError, match=r"cond\.asm:1:.*unknown name"):
+        isa.assemble(mcu, cond_src, filename="cond.asm")
+
+    # Invalid override type fails cleanly
+    with pytest.raises(isa.AssemblyError, match="expected bool"):
+        isa.assemble(mcu, "HLT", undefined_if_as_zero=1)  # type: ignore[arg-type]  # reason: negative validation test for non-bool override
+
+    # Opt-in via assemble() argument
+    img = isa.assemble(mcu, cond_src, filename="cond.asm", undefined_if_as_zero=True)
+    assert img.cells == {0: 0x13, 1: 0x16, 2: 0x18, 3: 0xF0}
+
+    bundle = tmp_path / "undef_if.isa.json"
+    img.save(bundle)
+    payload = json.loads(bundle.read_text(encoding="utf-8"))
+    assert payload["format"] == "isasim-assembly-2"
+    assert payload["options"]["undefined_if_as_zero"] is True
+    loaded = isa.Assembly.load(mcu, bundle)
+    assert loaded.cells == img.cells
+    sim = isa.Simulator(mcu)
+    sim.load_assembly(loaded)
+    assert sim.run(max_steps=10).stop_reason == "halted"
+
+    # Tampered options rejected
+    bad_bundle = tmp_path / "bad_opt.isa.json"
+    bad_payload = dict(payload)
+    bad_payload["options"] = {**payload["options"], "undefined_if_as_zero": 1}
+    bad_bundle.write_text(json.dumps(bad_payload), encoding="utf-8")
+    with pytest.raises(isa.LoadError):
+        isa.Assembly.load(mcu, bad_bundle)
+
+    extra_bundle = tmp_path / "extra_opt.isa.json"
+    extra_payload = dict(payload)
+    extra_payload["options"] = {**payload["options"], "unknown_opt": True}
+    extra_bundle.write_text(json.dumps(extra_payload), encoding="utf-8")
+    with pytest.raises(isa.LoadError):
+        isa.Assembly.load(mcu, extra_bundle)
+
+    # Strict scope: fail-closed everywhere outside .if / .elif / .elsif / .elseif
+    for bad_src in (
+        "ADD UNDEF\nHLT",
+        ".cell UNDEF\nHLT",
+        ".db UNDEF\nHLT",
+        ".space UNDEF\nHLT",
+        ".org UNDEF\nHLT",
+        "C EQU UNDEF\nHLT",
+        ".set S, UNDEF\nHLT",
+        "C EQU UNDEF\n.if C\n.endif\nHLT",
+        "LBL: HLT\n.if LBL\n.endif\n",
+    ):
+        with pytest.raises(isa.AssemblyError):
+            isa.assemble(mcu, bad_src, undefined_if_as_zero=True)
+
+    # Opt-in via AssemblerDialect and explicit override back to False
+    mcu_d = _base_mcu("undef_dialect", size=64)
+    mcu_d.dialect(undefined_if_as_zero=True)
+
+    @mcu_d.instr("0001 iiii", syntax="ADD {i}", cycles=1)
+    def add_d(st, i):
+        st.reg["v"] += i
+
+    @mcu_d.instr("1111 0000", syntax="HLT", cycles=1)
+    def hlt_d(st):
+        st.halt("done")
+
+    img_d = isa.assemble(mcu_d, cond_src, filename="cond_d.asm")
+    assert img_d.cells == img.cells
+    with pytest.raises(isa.AssemblyError, match="unknown name"):
+        isa.assemble(mcu_d, cond_src, filename="cond_d.asm", undefined_if_as_zero=False)
+
+    # Explicit override to False over dialect True survives bundle save/load
+    img_override = isa.assemble(
+        mcu_d, "HLT\n", filename="ov.asm", undefined_if_as_zero=False
+    )
+    ov_bundle = tmp_path / "ov.isa.json"
+    img_override.save(ov_bundle)
+    ov_payload = json.loads(ov_bundle.read_text(encoding="utf-8"))
+    assert ov_payload["format"] == "isasim-assembly-2"
+    assert ov_payload["options"]["undefined_if_as_zero"] is False
+    assert isa.Assembly.load(mcu_d, ov_bundle).cells == {0: 0xF0}
+
+
+def test_syntax_disambiguation_deferred_range_and_pass1_audit():
+    mcu = _base_mcu("disambig", cell_bits=16, size=256)
+    mcu.dialect(allow_const_hash_prefix=True)
+
+    # Two instructions with prefix overlap and NO range: syntax parsing disambiguates @# vs @
+    @mcu.instr("0001 0000 aaaaaaaa", syntax="OP @{a}", cycles=1)
+    def op_indirect(st, a):
+        st.reg["v"] = a
+
+    @mcu.instr("0010 0000 aaaaaaaa", syntax="OP @#{a}", cycles=1)
+    def op_imm_indirect(st, a):
+        st.reg["v"] = a
+
+    # Single instruction with full-width range + multi-syntax aliases: defers range to Pass 2
+    @mcu.instr(
+        "0011 0000 aaaaaaaa",
+        syntax=("JMP {a}", "GOTO {a}", "JMP  {a}"),
+        cycles=1,
+        operands={"a": isa.Operand(range=(0, 0xFF))},
+    )
+    def jmp(st, a):
+        st.next_pc = a
+
+    # Same-instruction alias with fixed zero-width + full-width range operand
+    @mcu.instr(
+        "0100 0000 aaaaaaaa",
+        syntax=("LD {a}, 16", "LD {a}, {base}"),
+        cycles=1,
+        operands={"a": isa.Operand(range=(0, 0xFF)), "base": isa.Operand(fixed=16)},
+    )
+    def ld_base(st, a):
+        st.reg["v"] = a
+
+    # Narrow range on single candidate still fails cleanly in Pass 2 when label exceeds range
+    @mcu.instr(
+        "0101 0000 aaaaaaaa",
+        syntax="SHORT {a}",
+        cycles=1,
+        operands={"a": isa.Operand(range=(0, 4))},
+    )
+    def short_op(st, a):
+        st.reg["v"] = a
+
+    # Multi-candidate range disambiguation still evaluates in Pass 1
+    @mcu.instr(
+        "0110 0000 0000 aaaa",
+        syntax="BRANCH {a}",
+        cycles=1,
+        operands={"a": isa.Operand(range=(0, 15))},
+    )
+    def br_short(st, a):
+        st.next_pc = a
+
+    @mcu.instr(
+        "0111 0000 0000 0000 aaaaaaaa aaaaaaaa",
+        syntax="BRANCH {a}",
+        cycles=2,
+        operands={"a": isa.Operand(range=(16, 0xFF))},
+    )
+    def br_long(st, a):
+        st.next_pc = a
+
+    @mcu.instr("1111 0000 0000 0000", syntax="HLT", cycles=1)
+    def hlt(st):
+        st.halt("done")
+
+    # Single-candidate pseudo with range defers to Pass 2 (allows forward label)
+    mcu.pseudo(
+        "CALL_P {t}",
+        "JMP {t}",
+        operands={"t": isa.Operand(range=(0, 0xFF))},
+    )
+    # Regression: pseudo with ignored + names unused in expansion must not crash Pass 2
+    mcu.pseudo(
+        "HINT_HLT {tag}",
+        "HLT",
+        operands={"tag": isa.Operand(ignored=True, names={"fast": 1, "slow": 2})},
+    )
+
+    src = (
+        "OP @#0x12\n"
+        "OP @0x34\n"
+        "OP @#target\n"
+        "OP @target\n"
+        "JMP target\n"
+        "LD target, 16\n"
+        "CALL_P target\n"
+        "BRANCH 5\n"
+        "BRANCH 32\n"
+        "HINT_HLT fast\n"
+        "target: HLT\n"
+    )
+    img = isa.assemble(mcu, src, filename="disambig.asm")
+    target_addr = img.symbols["target"]
+    assert target_addr == 11
+    assert img.cells == {
+        0: 0x2012,
+        1: 0x1034,
+        2: 0x2000 | target_addr,
+        3: 0x1000 | target_addr,
+        4: 0x3000 | target_addr,
+        5: 0x4000 | target_addr,
+        6: 0x3000 | target_addr,
+        7: 0x6005,
+        8: 0x7000,
+        9: 32,
+        10: 0xF000,
+        11: 0xF000,
+    }
+
+    # Deferred range still rejects out-of-range label in Pass 2
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*outside range 0\.\.4"):
+        isa.assemble(mcu, "SHORT far\n.org 10\nfar: HLT", filename="bad.asm")
+
+    # Deferred pseudo range rejects out-of-range label in Pass 2
+    mcu_pr = _base_mcu("pseudo_range", cell_bits=16, size=64)
+
+    @mcu_pr.instr("0001 0000 aaaaaaaa", syntax="JMP {a}", cycles=1)
+    def pr_jmp(st, a):
+        st.next_pc = a
+
+    @mcu_pr.instr("1111 0000 0000 0000", syntax="HLT", cycles=1)
+    def pr_hlt(st):
+        st.halt("done")
+
+    mcu_pr.pseudo("PJMP {t}", "JMP {t}", operands={"t": isa.Operand(range=(0, 3))})
+    assert isa.assemble(mcu_pr, "PJMP ok\nok: HLT").cells == {0: 0x1001, 1: 0xF000}
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*outside range 0\.\.3"):
+        isa.assemble(mcu_pr, "PJMP far\n.org 8\nfar: HLT", filename="bad.asm")
+
+    # Multi-candidate range disambiguation still rejects label without external_symbols
+    with pytest.raises(isa.AssemblyError, match=r"bad\.asm:1:.*label"):
+        isa.assemble(mcu, "BRANCH target\ntarget: HLT", filename="bad.asm")
+
+
+def test_external_symbols_priority_layout_fallback_validation_and_bundle(tmp_path):
+    mcu = _base_mcu("ext_sym", cell_bits=16, size=256)
+
+    @mcu.instr(
+        "0001 0000 0000 aaaa",
+        syntax="JUMP {a}",
+        cycles=1,
+        operands={"a": isa.Operand(range=(0, 15))},
+    )
+    def jump_short(st, a):
+        st.next_pc = a
+
+    @mcu.instr(
+        "0010 0000 0000 0000 aaaaaaaa aaaaaaaa",
+        syntax="JUMP {a}",
+        cycles=2,
+        operands={"a": isa.Operand(range=(16, 0xFF))},
+    )
+    def jump_long(st, a):
+        st.next_pc = a
+
+    @mcu.instr("0011 0000 aaaaaaaa", syntax="LOAD {a}", cycles=1)
+    def load_op(st, a):
+        st.reg["v"] = a
+
+    @mcu.instr("1111 0000 0000 0000", syntax="HLT", cycles=1)
+    def hlt(st):
+        st.halt("done")
+
+    # Priority: defines, local label, local EQU, local .set all override external_symbols without duplicate error
+    src = (
+        "LOCAL_EQU EQU 0x22\n"
+        ".set LOCAL_SET, 0x33\n"
+        "LOAD DEF_SYM\n"
+        "LOAD LOCAL_EQU\n"
+        "LOAD LOCAL_SET\n"
+        "LOAD LOCAL_LBL\n"
+        "LOAD EXT_ONLY\n"
+        "LOCAL_LBL: HLT\n"
+    )
+    ext = {
+        "DEF_SYM": 0x99,
+        "LOCAL_EQU": 0x98,
+        "LOCAL_SET": 0x97,
+        "LOCAL_LBL": 0x96,
+        "EXT_ONLY": 0x44,
+    }
+    img = isa.assemble(
+        mcu,
+        src,
+        filename="prio.asm",
+        defines={"DEF_SYM": 0x11},
+        external_symbols=ext,
+    )
+    assert img.cells == {
+        0: 0x3011,
+        1: 0x3022,
+        2: 0x3033,
+        3: 0x3005,  # LOCAL_LBL at addr 5 overrides external_symbols["LOCAL_LBL"]=0x96
+        4: 0x3044,  # EXT_ONLY falls back to external_symbols
+        5: 0xF000,
+    }
+    # external_symbols must not leak into Assembly.symbols or Assembly.constants
+    assert img.symbols == {"LOCAL_LBL": 5}
+    assert img.constants == {"DEF_SYM": 0x11, "LOCAL_EQU": 0x22, "LOCAL_SET": 0x33}
+
+    # Bundle save / load / Simulator.load_assembly round-trip
+    bundle = tmp_path / "ext.isa.json"
+    img.save(bundle)
+    payload = json.loads(bundle.read_text(encoding="utf-8"))
+    assert payload["format"] == "isasim-assembly-2"
+    assert payload["options"]["external_symbols"] == ext
+    loaded = isa.Assembly.load(mcu, bundle)
+    assert loaded.cells == img.cells
+    sim = isa.Simulator(mcu)
+    sim.load_assembly(loaded)
+    assert sim.run(max_steps=10).stop_reason == "halted"
+
+    # Case-insensitive fallback lookup
+    img_ci = isa.assemble(
+        mcu,
+        "LOAD ext_only\nHLT\n",
+        case_sensitive_names=False,
+        external_symbols={"EXT_ONLY": 0x55},
+    )
+    assert img_ci.cells == {0: 0x3055, 1: 0xF000}
+    with pytest.raises(isa.AssemblyError, match="unknown name"):
+        isa.assemble(
+            mcu,
+            "LOAD ext_only\nHLT\n",
+            case_sensitive_names=True,
+            external_symbols={"EXT_ONLY": 0x55},
+        )
+
+    # Layout expressions (without_labels=True): .space, .align, multi-candidate range fallback
+    layout_src = (
+        ".space PAD_LBL\n"
+        "JUMP TARGET\n"
+        ".org 0x20\n"
+        "PAD_LBL: HLT\n"
+        "TARGET: HLT\n"
+    )
+    with pytest.raises(isa.AssemblyError, match="label"):
+        isa.assemble(mcu, layout_src, filename="nolayout.asm")
+    layout_img = isa.assemble(
+        mcu,
+        layout_src,
+        filename="layout.asm",
+        external_symbols={"PAD_LBL": 2, "TARGET": 0x18},
+    )
+    # Pass 1 picked jump_long via external TARGET=0x18, Pass 2 encoded TRUE local TARGET=0x21!
+    assert layout_img.symbols == {"PAD_LBL": 0x20, "TARGET": 0x21}
+    assert layout_img.cells[0] == 0
+    assert layout_img.cells[1] == 0
+    assert layout_img.cells[2] == 0x2000
+    assert layout_img.cells[3] == 0x21
+
+    # If external_symbols estimate picked long form but true local label is out of range, Pass 2 fails closed
+    with pytest.raises(isa.AssemblyError, match=r"stale\.asm:1:.*outside range 16\.\.255"):
+        isa.assemble(
+            mcu,
+            "JUMP TARGET\nTARGET: HLT\n",
+            filename="stale.asm",
+            external_symbols={"TARGET": 0x20},
+        )
+
+    # Pass 1 .org using EQU referencing forward local label must not pollute Pass 2 constant cache
+    org_src = (
+        "OFFSET EQU LATER + 2\n"
+        ".org OFFSET\n"
+        "LATER: LOAD OFFSET\n"
+        "HLT\n"
+    )
+    org_img = isa.assemble(mcu, org_src, external_symbols={"LATER": 4})
+    assert org_img.symbols == {"LATER": 6}
+    assert org_img.constants == {"OFFSET": 8}
+    assert org_img.cells == {6: 0x3008, 7: 0xF000}
+
+    # Preprocessor conditionals do NOT treat external_symbols as macros
+    with pytest.raises(isa.AssemblyError, match="unknown name"):
+        isa.assemble(mcu, ".if EXT_ONLY\nHLT\n.endif\n", external_symbols={"EXT_ONLY": 1})
+    pre_img = isa.assemble(
+        mcu,
+        ".ifdef EXT_ONLY\nLOAD 1\n.else\nLOAD EXT_ONLY\n.endif\nHLT\n",
+        external_symbols={"EXT_ONLY": 7},
+    )
+    assert pre_img.cells == {0: 0x3007, 1: 0xF000}
+
+    # Validation errors on external_symbols
+    for bad_ext in (
+        [("A", 1)],
+        {"A": True},
+        {"A": False},
+        {"A": "1"},
+        {"A": 1.5},
+        {"1BAD": 1},
+        {"bad key": 1},
+        {123: 1},
+    ):
+        with pytest.raises(isa.AssemblyError):
+            isa.assemble(mcu, "HLT", external_symbols=bad_ext)  # type: ignore[arg-type]  # reason: negative validation test for invalid external_symbols entries
+
+    with pytest.raises(isa.AssemblyError, match="duplicate external symbol"):
+        isa.assemble(
+            mcu,
+            "HLT",
+            case_sensitive_names=False,
+            external_symbols={"Foo": 1, "foo": 2},
+        )
+
+    mcu_hex = _base_mcu("ext_hex", cell_bits=16, size=32)
+    mcu_hex.dialect(suffix_radix=True, allow_alpha_leading_hex=True)
+
+    @mcu_hex.instr("1111 0000 0000 0000", syntax="HLT", cycles=1)
+    def hlt_hex(st):
+        st.halt("done")
+
+    with pytest.raises(isa.AssemblyError, match="conflicts with alpha-leading hex"):
+        isa.assemble(mcu_hex, "HLT", external_symbols={"FFh": 1})

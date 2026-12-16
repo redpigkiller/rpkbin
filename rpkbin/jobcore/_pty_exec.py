@@ -25,7 +25,7 @@ def main() -> None:
             env = json.loads(stream.read())
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
         os.tcsetpgrp(0, os.getpgrp())
-        # Python ignores SIGPIPE; external commands should receive its default.
+        # Ref: ADR-0002 — restore default SIGPIPE for external POSIX commands
         if hasattr(signal, "SIGPIPE"):
             signal.signal(signal.SIGPIPE, signal.SIG_DFL)
         mode, *args = sys.argv[3:]

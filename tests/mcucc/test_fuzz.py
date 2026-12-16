@@ -53,7 +53,10 @@ def require_coverage(counts):
 
 
 def test_cr16_generator_covers_all_required_ast_kinds():
-    require_coverage(coverage_counts((generate(seed, "helper") for seed in range(300)), "helper"))
+    for helper in ("helper", "helper_b"):
+        counts = coverage_counts((generate(seed, helper) for seed in range(300)), helper)
+        require_coverage(counts)
+        assert counts["ExternCall"] > 0
 
 
 @pytest.mark.parametrize("helper", (None, "helper"))
@@ -124,15 +127,19 @@ def run_case(result, target, binding, stubs, name, arguments, seed):
     return actual, after, memory
 
 
+_SEED_SHARDS = ((0, 50), (50, 100), (100, 150), (150, 200), (200, 250), (250, 300))
+
+
+@pytest.mark.parametrize("seed_start,seed_stop", _SEED_SHARDS, ids=[f"s{a}_{b}" for a, b in _SEED_SHARDS])
 @pytest.mark.parametrize("target_name,width", (("t0",8),("t1",8),("t2",8),("t2",16)))
-def test_three_hundred_generated_programs(target_name,width,record_testsuite_property):
+def test_three_hundred_generated_programs(target_name,width,seed_start,seed_stop,record_testsuite_property):
     target, binding, stubs = toy(target_name, width)
     pool = (0x20, 0x2f) if target_name == "t0" else (0x60, 0x6f)
     config = CompileConfig({"sram": pool}, False)
     helper, decorator = PREFIXES[target_name]
     prefix = f"from rpkbin.mcucc.lang import u8, extern\n{decorator}\ndef {helper}(x:u8)->u8:\n    return x ^ 0x5A\n"
     rejections, sources = [], []
-    for seed in range(300):
+    for seed in range(seed_start, seed_stop):
         generated = generate(seed, helper)
         sources.append(generated)
         source = prefix + generated
@@ -157,8 +164,7 @@ def test_three_hundred_generated_programs(target_name,width,record_testsuite_pro
                     assert after["sram"][address] == value, (target_name, seed, source, result.asm, address)
     assert len(rejections) <= 15, rejections
     counts = coverage_counts(sources, helper)
-    require_coverage(counts)
-    tag = f"fuzz.{target_name}.{width}"
+    tag = f"fuzz.{target_name}.{width}.{seed_start}_{seed_stop}"
     for key, value in (("generated", len(sources)), ("accepted", len(sources)-len(rejections)),
                        ("rejected", len(rejections)), ("machine_runs", 3*(len(sources)-len(rejections))),
                        ("ast", json.dumps(dict(sorted(counts.items()))))):

@@ -106,9 +106,7 @@ class AttemptSink(AttemptReceiver):
         self._workspace._save_attempt(self._job, self._attempt, flush=flush, snapshot=snapshot)
 
     def _write_scope(self):
-        # Publications on the input thread are still staged under Flow's lock.
-        # If cutoff wins, Flow seals before clearing this batch. Live writes
-        # and the batch commit itself always take the Job event lock.
+        # Ref: ADR-0001 — staged under Flow lock; live writes and commit take Job event lock
         if self._input_thread == threading.get_ident():
             return nullcontext()
         return self._job._events_lock
@@ -200,8 +198,7 @@ class AttemptSink(AttemptReceiver):
                     with session._publication_lock:
                         self._commit_input(session)
                 raise
-        # Keep the callback's lock-order restrictions without holding the
-        # actual event lock. The runner can seal this attempt at its deadline.
+        # Ref: ADR-0001 — enforce callback lock order without holding _events_lock
         try:
             with job._events_lock.input_callback(a):
                 self._notify_log(record)
@@ -340,8 +337,7 @@ class AttemptSink(AttemptReceiver):
                 raise OSError("Flow history save failed; inspect archive health")
 
     def flush_source(self):
-        # Caller serializes input with the Job event lock. No user callback
-        # runs inside this SQLite batch.
+        # Ref: ADR-0001 — caller holds Job event lock; no user callback inside SQLite batch
         if not self._archive_group:
             return True
         a = self._attempt

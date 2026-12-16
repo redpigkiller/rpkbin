@@ -43,7 +43,6 @@ body {
 }
 [hidden] { display: none !important; }
 
-/* Buttons & Inputs */
 button, .btn {
   background: var(--bg2);
   color: var(--text);
@@ -140,7 +139,6 @@ label {
   font-size: 11px;
 }
 
-/* Top Header (Global / Manager Scope) */
 .topbar {
   display: flex;
   align-items: center;
@@ -226,7 +224,6 @@ label {
   white-space: nowrap;
 }
 
-/* Status Strip: Workspace Info + Persistent Last Action Feedback */
 .status-bar {
   --status-height: 28px;
   display: flex;
@@ -350,7 +347,6 @@ label {
 .status-stdin-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
 #btnSend.just-sent { background: rgba(34, 197, 94, 0.25); border-color: var(--green); color: #dcfce7; }
 
-/* Main Views */
 .view {
   display: none;
   flex: 1;
@@ -362,7 +358,6 @@ label {
   flex-direction: column;
 }
 
-/* Monitor Toolbar (Filters + Checked Batch Scope) */
 .toolbar {
   display: flex;
   align-items: center;
@@ -394,7 +389,6 @@ label {
   padding: 0 3px;
 }
 
-/* Split Pane */
 .split-pane {
   --list-width: 42%;
   --list-height: 36%;
@@ -462,7 +456,6 @@ label {
 body.resizing { user-select: none; cursor: col-resize; }
 body.resizing-row { user-select: none; cursor: row-resize; }
 
-/* Left Job Table */
 .table-wrap {
   flex: 1;
   min-height: 0;
@@ -525,7 +518,6 @@ tr.job-row.selected td:first-child {
   max-width: 118px;
 }
 
-/* Status & Verdict Badges */
 .status-badge {
   display: inline-block;
   padding: 1px 6px;
@@ -586,7 +578,6 @@ tr.job-row.selected td:first-child {
   font-size: 10.5px;
 }
 
-/* Right Pane Header & Tabs */
 .job-detail-header {
   padding: 3px 8px;
   flex-shrink: 0;
@@ -682,7 +673,6 @@ tr.job-row.selected td:first-child {
   flex-shrink: 0;
 }
 
-/* Log View & Details View */
 .log-view {
   display: flex;
   flex: 1;
@@ -713,7 +703,6 @@ tr.job-row.selected td:first-child {
 .action-receipt + .action-receipt { border-top: 1px solid var(--border); }
 .action-row strong { flex: 1; min-width: 90px; overflow-wrap: anywhere; }
 
-/* Log Toolbar & Scrollable Log Box */
 .log-toolbar {
   padding: 2px 8px;
   flex-shrink: 0;
@@ -782,7 +771,6 @@ tr.job-row.selected td:first-child {
   font-weight: 600;
 }
 
-/* Interactive Command Bar (Selected Job Scope) */
 .console-footer {
   padding: 4px 8px;
   flex-shrink: 0;
@@ -854,7 +842,6 @@ tr.job-row.selected td:first-child {
 .stdin-sig-item { justify-content: space-between; font-family: var(--font-mono); font-size: 11px; }
 .stdin-sig-desc { font-family: var(--font-sans); color: var(--muted); font-size: 10.5px; margin-left: 8px; }
 
-/* Notices & Overlays */
 .source-stop { flex-shrink: 0; white-space: nowrap; }
 .history-notice, .batch-input {
   padding: 4px 10px;
@@ -882,7 +869,6 @@ tr.job-row.selected td:first-child {
 .file-list button { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sort-button { border: 0; padding: 0; font: inherit; color: inherit; background: transparent; cursor: pointer; }
 
-/* Panels & Modals */
 .card {
   background: var(--bg1);
   border: 1px solid var(--border);
@@ -1351,8 +1337,6 @@ body.fb-resizing { user-select: none; }
   .fb-col-mtime, .fb-entry-mtime { display: none; }
 }
 
-
-/* Responsive: Medium / Side-by-Side Window (e.g. 736x540) */
 @media (max-width: 960px) {
   .topbar { padding: 3px 8px; gap: 3px 8px; }
   .brand-group { flex: 1 1 100%; }
@@ -1367,7 +1351,6 @@ body.fb-resizing { user-select: none; }
   .meta-pid { display: none; }
 }
 
-/* Responsive: Compact / Low-Height Window (e.g. 600x450) */
 @media (max-width: 660px), (max-height: 490px) {
   body { font-size: 12.5px; }
   button, .btn, input[type="text"], input[type="search"], input[type="number"], select {
@@ -1494,7 +1477,6 @@ body.archive-only #monitorSplit .pane-right { display: flex !important; flex: 1 
   .analysis-toolbar { gap: 4px 6px; padding: 4px 6px; }
   .job-detail-header .detail-toolbar { justify-content: flex-start; }
 }
-/* Top Bar (T2: single-line 28px bar with subtle vertical dividers) */
 .topbar.compact-chrome { flex-wrap: nowrap; min-height: 28px; padding: 2px 8px; gap: 8px; }
 .topbar-left { display: flex; align-items: center; gap: 7px; flex: 1 1 auto; min-width: 0; }
 .topbar-right { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; flex: 0 1 auto; justify-content: flex-end; min-width: 0; }
@@ -2371,7 +2353,6 @@ th[data-column-drop="right"] { box-shadow: inset -2px 0 0 var(--accent); }
   .reader-toolbar .control-popup { top: 100%; left: 6px; right: 6px; width: auto; max-width: none; max-height: 55vh; }
 }
 
-/* Queue Editor (J3-A: equal-width leading rounded pills + terse layout) */
 .queue-editor { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 8px 10px; background: var(--bg0); }
 .qe-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 6px 10px; background: var(--bg1); border: 1px solid var(--border); border-radius: 6px; }
 .qe-header-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

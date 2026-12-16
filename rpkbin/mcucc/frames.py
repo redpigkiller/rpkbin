@@ -3,10 +3,10 @@
 from dataclasses import replace
 
 from .errors import AllocationError, UnsupportedError
-from .expand import MInstr, _TargetRef, _conflicts, _expand_branch, _move, _parallel, _writes, expand
+from .expand import MInstr, _TargetRef, _conflicts, _expand_br_dec, _expand_branch, _parallel, _writes, expand
 from .ir import Imm, VReg, _ir_defs_uses, _live
-from .machine import _call_units, defs_uses
-from .target import MemLoc, RegLoc, SlotLoc, T, _width, units
+from .machine import _call_units, _ret_locs, defs_uses
+from .target import MemLoc, R, RegLoc, SlotLoc, T, _width, units
 from .saves import _save_plans
 
 
@@ -61,7 +61,7 @@ class _Builder:
 
     def _return_form(self):
         occupied = set()
-        for value in (self.function.abi.get("ret"), *self.function.abi.get("preserves", ())):
+        for value in (*_ret_locs(self.function.abi), *self.function.abi.get("preserves", ())):
             if value is not None:
                 occupied.update(units(self.ctx.target, value))
         candidates = [f for f in self.ctx.forms.get(("ret", 0), ()) if not set().union(*(units(self.ctx.target, r) for r in f.clobbers)) & occupied]
@@ -72,11 +72,20 @@ class _Builder:
 
     def _call(self, instruction, bid, index):
         callee = self.interfaces[instruction.meta["callee"]]
-        if any(loc is None for loc in callee["args"]) or (instruction.dst is not None and callee["ret"] is None):
+        outs = (instruction.dst,) if instruction.dst is not None else instruction.meta.get("outs", ())
+        ret_locs = _ret_locs(callee)
+        if any(loc is None for loc in callee["args"]) or (outs and len(ret_locs) != len(outs)):
             raise UnsupportedError(f"{self.function.name}:{instruction.meta['line']}: callee ABI lacks argument/return width")
         destroyed = _call_units(self.ctx.target, callee)
-        live = self.points[bid, index] - {instruction.dst}
-        saved = [v for v in sorted(live, key=lambda v: v.id) if self.ctx._units(self.locations[v]) & destroyed]
+        arg_pairs = []
+        arg_written = set()
+        for value, dest in zip(instruction.args, callee["args"]):
+            dest_loc = RegLoc(dest) if isinstance(dest, str) else dest
+            arg_pairs.append((self._position(value), dest_loc, value.width))
+            if self._position(value) != dest_loc:
+                arg_written.update(units(self.ctx.target, dest_loc))
+        live = self.points[bid, index] - set(outs)
+        saved = [v for v in sorted(live, key=lambda v: v.id) if self.ctx._units(self.locations[v]) & (destroyed | arg_written)]
         if any(isinstance(self.locations[v], MemLoc) for v in saved):
             raise AllocationError(f"{self.function.name}:{instruction.meta['line']}: call clobbers a fixed ABI memory value")
         stable = live - set(saved)
@@ -85,21 +94,23 @@ class _Builder:
             raise UnsupportedError(f"{self.function.name}:{instruction.meta['line']}: missing absolute call form")
         form = min(calls, key=lambda f: (f.bytes, self.ctx.form_order[f.id]))
         operand = next(o for o in form.operands if isinstance(o, T))
-        destination = self.ctx._units(self.locations[instruction.dst]) if instruction.dst is not None and not self._relaxed_dst else frozenset()
-        stable_units=self._units(stable)
-        def finish(prefix,backups):
-            sequence=list(prefix)
-            pairs=[(self._position(value),RegLoc(dest) if isinstance(dest,str) else dest,value.width) for value,dest in zip(instruction.args,callee["args"])]
-            sequence.extend(self._tag(_parallel(self.ctx,pairs,stable_units),bid,index,"call-args"))
-            sequence.extend(self._tag([MInstr(form,{operand.name:instruction.meta["callee"]})],bid,index,"call",callee))
-            if instruction.dst is not None:
-                ret=RegLoc(callee["ret"]) if isinstance(callee["ret"],str) else callee["ret"]
-                sequence.extend(self._tag(_move(self.ctx,ret,self.locations[instruction.dst],instruction.dst.width,stable_units,set()),bid,index,"call-result"))
-            protected=set(stable_units)|set(destination)
-            for restore,covered in reversed(backups):
-                if any(_conflicts(self.ctx,_writes(self.ctx,m),protected) for m in restore):
+        destination = set().union(*(self.ctx._units(self.locations[v]) for v in outs)) if outs and not self._relaxed_dst else frozenset()
+        stable_units = self._units(stable)
+        def finish(prefix, backups):
+            sequence = list(prefix)
+            pairs = [(self._position(value), RegLoc(dest) if isinstance(dest, str) else dest, value.width)
+                     for value, dest in zip(instruction.args, callee["args"])]
+            sequence.extend(self._tag(_parallel(self.ctx, pairs, stable_units), bid, index, "call-args"))
+            sequence.extend(self._tag([MInstr(form, {operand.name: instruction.meta["callee"]})], bid, index, "call", callee))
+            if outs:
+                ret_pairs = [(RegLoc(loc) if isinstance(loc, str) else loc, self.locations[v], v.width)
+                             for loc, v in zip(ret_locs, outs)]
+                sequence.extend(self._tag(_parallel(self.ctx, ret_pairs, stable_units), bid, index, "call-result"))
+            protected = set(stable_units) | set(destination)
+            for restore, covered in reversed(backups):
+                if any(_conflicts(self.ctx, _writes(self.ctx, m), protected) for m in restore):
                     return None
-                sequence.extend(self._tag(restore,bid,index,"call-restore"))
+                sequence.extend(self._tag(restore, bid, index, "call-restore"))
                 protected.update(covered)
             return sequence
         def plan(position,prefix,backups,pushed):
@@ -219,20 +230,28 @@ class _Builder:
                                           bid, index, "park"))
             if term.op == "ret":
                 if term.args:
-                    ret = self.function.abi["ret"]
-                    destination = RegLoc(ret) if isinstance(ret, str) else ret
-                    moves = _move(self.ctx, self._position(term.args[0]), destination, self.function.ret_width, set(), set())
+                    ret_locs = _ret_locs(self.function.abi)
+                    pairs = [(self._position(arg), RegLoc(loc) if isinstance(loc, str) else loc, arg.width)
+                             for arg, loc in zip(term.args, ret_locs)]
+                    moves = _parallel(self.ctx, pairs, set())
                     sequence.extend(self._tag(moves, bid, index, "return"))
                 sequence.extend(self._tag([MInstr(ret_form, {})], bid, index, "ret"))
             elif term.op == "jmp":
                 if not self.ctx._optimistic and term.meta["target"] != following:
                     busy = frozenset(self._units(self.points[bid, index]))
-                    forms = [f for f in self.ctx.forms["jmp", 0] if not any(units(self.ctx.target, name) & busy for name in f.clobbers)]
+                    forms = [f for f in self.ctx.forms.get(("jmp", 0), ()) if not any(units(self.ctx.target, name) & busy for name in f.clobbers)]
                     if not forms:
                         raise UnsupportedError(f"{self.function.name}: no jump form preserves live units in block {bid}")
                     form = min(forms, key=lambda f: (f.bytes, self.ctx.form_order[f.id]))
                     operand = next(o for o in form.operands if isinstance(o, T))
                     sequence.extend(self._tag([MInstr(form, {operand.name: _TargetRef(term.meta["target"])})], bid, index, "jump"))
+            elif term.op == "br_dec":
+                self.ctx._branch_targets = term.meta["true"], term.meta["false"]
+                result = _expand_br_dec(self.ctx, term.meta["cond"], term.dst, term.args[0], self.locations,
+                                        self._units(self.points[bid, index] - {term.dst}), following)
+                if result is None:
+                    raise AllocationError(f"{self.function.name}:{term.meta.get('line', 1)}: no legal dec/branch expansion for br_dec; register class/scratch unavailable")
+                sequence.extend(self._tag(result.mir, bid, index, "branch"))
             else:
                 self.ctx._branch_targets = term.meta["true"], term.meta["false"]
                 result = _expand_branch(self.ctx, term.meta["cond"], *term.args, self.locations,
@@ -246,21 +265,27 @@ class _Builder:
         preserved = [p for p in self.function.abi.get("preserves", ()) if units(self.ctx.target, p) & written]
         prologue, restore = [], []
         abi_inputs = set().union(*(units(self.ctx.target, loc) for loc in self.function.abi["args"] if loc is not None))
-        preserved=sorted(preserved,key=lambda r:self.ctx.reg_order[r])
-        destination=units(self.ctx.target,self.function.abi["ret"]) if self.function.abi["ret"] is not None else frozenset()
-        def preserve_plan(index,records,pushed):
-            if index==len(preserved):
-                protected=set(destination)
-                for _,after,covered in reversed(records):
-                    if any(_conflicts(self.ctx,_writes(self.ctx,m),protected) for m in after):
+        pushable = {name for form in self.ctx.target.forms if form.op == "push"
+                    for operand in form.operands if isinstance(operand, R) for name in self.ctx.classes[operand.cls]}
+        preserved = sorted(preserved, key=lambda r: (0 if r in pushable else 1, self.ctx.reg_order[r]))
+        ret_locs = _ret_locs(self.function.abi)
+        destination = frozenset().union(*(units(self.ctx.target, loc) for loc in ret_locs)) if ret_locs else frozenset()
+        all_preserve_units = set().union(*(units(self.ctx.target, r) for r in self.function.abi.get("preserves", ())))
+        prologue_scratch = frozenset().union(*(units(self.ctx.target, r) for r in pushable)) - all_preserve_units - abi_inputs
+        def preserve_plan(index, records, pushed):
+            if index == len(preserved):
+                protected = set(destination)
+                for _, after, covered in reversed(records):
+                    if any(_conflicts(self.ctx, _writes(self.ctx, m), protected) for m in after):
                         return None
                     protected.update(covered)
                 return records
-            name=preserved[index]
+            name = preserved[index]
             width = _width(self.ctx.target, name)
             slot = SlotLoc("preserve", self.ctx.reg_order[name], 0, width // self.ctx.target.cell_bits)
-            protected = abi_inputs | set().union(*(units(self.ctx.target, other) for other in self.function.abi.get("preserves", ()) if other != name))
-            options=_save_plans(self.ctx,RegLoc(name),slot,width,protected,destination,destination,pushed)
+            protected = abi_inputs | set().union(*(units(self.ctx.target, other) for other in preserved[index + 1:]))
+            options = _save_plans(self.ctx, RegLoc(name), slot, width, protected, destination, destination, pushed,
+                                  prologue_scratch=prologue_scratch)
             for before,after,group,covered in options:
                 groups=(*pushed,group) if group is not None and group not in pushed else pushed
                 selected=preserve_plan(index+1,[*records,*([(before,after,covered)] if before or after else [])],groups)
@@ -278,7 +303,7 @@ class _Builder:
         for bid, sequence in blocks.items():
             if sequence and sequence[-1].op == "ret":
                 tail = []
-                protected = units(self.ctx.target, self.function.abi["ret"]) if self.function.abi["ret"] is not None else set()
+                protected = frozenset().union(*(units(self.ctx.target, loc) for loc in ret_locs)) if ret_locs else set()
                 for after,covered in restore:
                     if any(_conflicts(self.ctx,_writes(self.ctx,m),protected) for m in after):
                         raise AllocationError(f"{self.function.name}: preserve restore clobbers an already restored/return location")
@@ -288,7 +313,7 @@ class _Builder:
         return blocks
 
 
-def _concretize(function, blocks, locations, ctx, occupied):
+def _concretize(function, blocks, locations, ctx, occupied, *, pool_overlay=False):
     slots = {}
     def record(value):
         if isinstance(value, SlotLoc):
@@ -305,8 +330,51 @@ def _concretize(function, blocks, locations, ctx, occupied):
     public = []
     if slots:
         space, (low, high) = next(iter(ctx.pool.items()))
-        for kind, key in sorted(slots, key=lambda p: (("vreg", "callsave", "preserve", "ptemp").index(p[0]), p[1])):
+        vreg_inter = {}
+        if pool_overlay:
+            vreg_by_id = {v.id: v for v in locations if isinstance(locations[v], SlotLoc) and locations[v].kind == "vreg"}
+            for vid in vreg_by_id:
+                vreg_inter[vid] = set()
+            def add_clique(items):
+                vids = sorted({v.id for v in items if v.id in vreg_by_id})
+                for i, a in enumerate(vids):
+                    for b in vids[i + 1:]:
+                        vreg_inter[a].add(b)
+                        vreg_inter[b].add(a)
+            points = ctx.park_points if ctx.park_points is not None else _live(function)[2]
+            add_clique(function.params)
+            for block in function.blocks:
+                for pos, instruction in enumerate((*block.instrs, block.term)):
+                    live_set = set(points[block.id, pos])
+                    add_clique(live_set)
+                    for d in _ir_defs_uses(instruction)[0]:
+                        if d.id in vreg_by_id:
+                            for w in live_set:
+                                if w.id != d.id and w.id in vreg_by_id:
+                                    vreg_inter[d.id].add(w.id)
+                                    vreg_inter[w.id].add(d.id)
+        vreg_pool_spans = []  # list of (start, cap_count, {vid, ...})
+        order = sorted(
+            slots,
+            key=lambda p: (
+                ("vreg", "callsave", "preserve", "ptemp").index(p[0]),
+                -slots[p] if pool_overlay and p[0] == "vreg" else 0,
+                p[1],
+            ),
+        )
+        for kind, key in order:
             count = slots[kind, key]
+            if pool_overlay and kind == "vreg":
+                reused = None
+                peers = vreg_inter.get(key, set())
+                for span_start, cap_count, holders in vreg_pool_spans:
+                    if count <= cap_count and not (peers & holders):
+                        holders.add(key)
+                        reused = MemLoc(space, span_start, count)
+                        break
+                if reused is not None:
+                    allocated[kind, key] = reused
+                    continue
             start = low
             while start + count - 1 <= high and any((space, address) in occupied for address in range(start, start + count)):
                 start += 1
@@ -315,6 +383,8 @@ def _concretize(function, blocks, locations, ctx, occupied):
             allocated[kind, key] = MemLoc(space, start, count)
             occupied.update((space, address) for address in range(start, start + count))
             public.append((space, start, count))
+            if pool_overlay and kind == "vreg":
+                vreg_pool_spans.append((start, count, {key}))
     def concrete(location):
         if isinstance(location, SlotLoc):
             base = allocated[location.kind, location.key]

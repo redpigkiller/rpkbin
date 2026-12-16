@@ -5,9 +5,9 @@ from dataclasses import replace
 from .assemble import _arguments, _encode, _placement
 from .errors import InternalError, TargetError, UnsupportedError, _EncodeLengthError
 from .ir import Imm, VReg, _ir_defs_uses, _live, _successors
-from .machine import _call_units, _callee_name, _in_pool, _reported_clobbers, _written_units, defs_uses
+from .machine import _call_units, _callee_name, _in_pool, _reported_clobbers, _ret_locs, _written_units, defs_uses
 from .opsem import _MSB0_FLAGS, condition_holds, evaluate, flag_value
-from .target import I, M, P, R, T, MemLoc, RegLoc, SlotLoc, _seq, part, units
+from .target import I, M, P, R, T, MemLoc, RegLoc, SlotLoc, _seq, _width, part, units
 
 
 def _fail(fn, check, detail):
@@ -40,6 +40,10 @@ def _branch_msb0(block, width):
                 proof = 0 if any(isinstance(arg, Imm) and arg.value < bound for arg in args) else 1 + min(map(depth, args))
             case "shr":
                 proof = 0 if isinstance(args[1], Imm) and args[1].value >= 1 else 5
+            case "bclr":
+                proof = 0 if isinstance(args[1], Imm) and args[1].value == width - 1 else 1 + depth(args[0])
+            case "bset":
+                proof = 1 + depth(args[0]) if isinstance(args[1], Imm) and args[1].value < width - 1 else 5
             case "mov":
                 proof = 1 + depth(args[0])
             case _:
@@ -95,12 +99,12 @@ def _physical_cfg(fn):
     successors = {}
     for index, instruction in enumerate(fn.mir):
         following = (index + 1,) if index + 1 < len(fn.mir) else ()
-        if instruction.op in ("jmp", "br"):
+        if instruction.op in ("jmp", "br", "br_cmp", "br_bit", "br_dec"):
             operand = next(o for o in instruction.form.operands if isinstance(o, T))
             destination = instruction.values[operand.name]
             if destination not in labels:
                 _fail(fn, "V1", f"missing local destination {destination!r}")
-            successors[index] = (labels[destination],) + (following if instruction.op == "br" else ())
+            successors[index] = (labels[destination],) + (following if instruction.op in ("br", "br_cmp", "br_bit", "br_dec") else ())
         else:
             successors[index] = () if instruction.op == "ret" else following
     return successors
@@ -178,7 +182,7 @@ def _park_liveness(fn, target, incoming):
         ins = (*blocks[block].instrs, blocks[block].term)[position]
         defined, used = _ir_defs_uses(ins)
         live = (original[point] - defined) | used
-        if v not in live or units(target, fn._locations[v]) != units(target, register):
+        if v not in live or not units(target, fn._locations[v]) <= units(target, register):
             _fail(fn, "V11(c)", f"invalid park location or liveness at {index}")
         parked = {values[marker[0]] for marker, _ in stack}
         if m.op == "pop":
@@ -261,7 +265,7 @@ def _flow(fn, target, *, pool_private=False, incoming=None):
             term = block.term
             # P4 can replace a jump to a return with the return itself.
             destinations = (term.meta["target"],) if term.op == "jmp" else (
-                term.meta["true"], term.meta["false"]) if term.op == "br" else ()
+                term.meta["true"], term.meta["false"]) if term.op in ("br", "br_dec") else ()
             targets = {block.id} if term.op == "ret" else {
                 result for bid in destinations if (result := return_target(bid)) is not None}
             if not targets:
@@ -333,7 +337,7 @@ def _origins(fn, target, reachable, interfaces, private):
             before_jump = True
         if before_jump and index in reachable:
             straight_line.add(index)
-        if machine.op in ("br", "jmp", "ret"):
+        if machine.op in ("br", "br_cmp", "br_bit", "br_dec", "jmp", "ret"):
             before_jump = False
         if machine._label is not None:
             continue
@@ -373,8 +377,8 @@ def _origins(fn, target, reachable, interfaces, private):
                 continue
         if index not in reachable or machine.op not in ("st", "st_ind", "push", "call", "asm"):
             continue
-        move = move_roles.get(role) == op or (
-            role in ("body", "spill") and op not in ("entry", "ret", "jmp", "br", "call", "asm", "prologue"))
+        move = (move_roles.get(role) == op or (role == "branch" and op == "br_dec")) or (
+            role in ("body", "spill") and op not in ("entry", "ret", "jmp", "br", "br_dec", "call", "asm", "prologue"))
         if move and machine.op == "push":
             continue
         if move and machine.op == "st":
@@ -442,16 +446,33 @@ def _expression(op, width, args):
         op, args = "sub", (0, args[0])
     if len(args) == 2:
         a, b = args
-        if b == 0 and op in ("add", "sub", "or", "xor", "shl", "shr"):
+        if b == 0 and op in ("add", "sub", "or", "xor", "shl", "shr", "ashr"):
             return a
+        if op == "mul":
+            if b == 0 or a == 0:
+                return 0
+            if b == 1:
+                return a
+            if a == 1:
+                return b
         if op == "and" and b == (1 << width) - 1:
             return a
         if a == b and op in ("xor", "sub"):
             return 0
-        if op in ("add", "and", "or", "xor"):
+        if op in ("add", "mul", "and", "or", "xor"):
             args = tuple(sorted(args, key=repr))
-        if op in ("shl", "shr") and isinstance(a, tuple) and a[:2] == (op, width) and isinstance(a[2][1], int) and isinstance(b, int):
+        if op in ("shl", "shr", "ashr") and isinstance(a, tuple) and a[:2] == (op, width) and isinstance(a[2][1], int) and isinstance(b, int):
             args = (a[2][0], a[2][1] + b)
+        elif op in ("add", "sub"):
+            base, k = (a, b) if isinstance(b, int) else (b, a) if (op == "add" and isinstance(a, int)) else (None, None)
+            if isinstance(base, tuple) and base[:2] == (op, width):
+                b0, b1 = base[2]
+                inner, k1 = (b0, b1) if isinstance(b1, int) else (b1, b0) if (op == "add" and isinstance(b0, int)) else (None, None)
+                if inner is not None:
+                    merged = (k + k1) & ((1 << width) - 1)
+                    if merged == 0:
+                        return inner
+                    args = tuple(sorted((inner, merged), key=repr)) if op == "add" else (inner, merged)
     return (op, width, args)
 
 
@@ -503,8 +524,14 @@ class _State:
         op, result = form.op, None
         if op in ("const", "mov", "ld"):
             result = args["a"]
-        elif op in ("add", "sub", "and", "or", "xor", "not", "neg", "shl", "shr"):
+        elif op in ("trunc", "hi"):
+            result = _piece(args["a"], int(op == "hi"), self.target.cell_bits)
+        elif op == "zext":
+            result = _join(0, args["a"], self.target.cell_bits)
+        elif op in ("add", "sub", "mul", "and", "or", "xor", "not", "neg", "shl", "shr", "ashr", "sext", "bset", "bclr", "bswap"):
             result = _expression(op, form.width, tuple(args[a] for a in ("a", "b") if a in args))
+        elif op == "br_dec":
+            result = _expression("sub", form.width, (args["a"], 1))
         elif op == "st":
             self.write(values[form.bind["a"]], args["b"])
         elif op == "push":
@@ -523,7 +550,10 @@ class _State:
             for unit in _call_units(self.target, callee):
                 self.cells[unit] = ("unknown-call", token, unit)
             ret = callee["ret"]
-            if ret is not None:
+            if isinstance(ret, tuple):
+                for idx, loc in enumerate(ret):
+                    self.write(loc, ("unknown-result", token, idx))
+            elif ret is not None:
                 self.write(ret, ("unknown-result", token))
         for name in (() if op == "call" else form.clobbers):
             for unit in units(self.target, name):
@@ -532,7 +562,7 @@ class _State:
             self.write(values[form.bind["dst"]], result)
         for name,word in (form.flags_write or {}).items():
             if word == "zero":
-                self.condition_values[name] = _expression("sub",form.width,(args["a"],args["b"])) if op == "cmp" else result
+                self.condition_values[name] = _expression("sub",form.width,(args["a"],args["b"])) if op in ("cmp", "br_cmp") else result
             else:
                 self.condition_values.pop(name,None)
 
@@ -626,7 +656,12 @@ def _values(fn, target, points, interfaces, pool, *, pool_private, park_entries=
                     logical.invalidate(instruction.meta["space"], origin)
             elif op == "call":
                 coverage.add("call semantics are abstract; boundary moves checked")
-                result = ("unknown-result", origin)
+                outs = instruction.meta.get("outs", ())
+                if outs:
+                    for idx, out_vreg in enumerate(outs):
+                        expected[out_vreg] = ("unknown-result", origin, idx)
+                else:
+                    result = ("unknown-result", origin)
             elif op == "asm":
                 coverage.add("inline assembly semantics are abstract")
                 for value in instruction.meta["outs"]:
@@ -639,6 +674,8 @@ def _values(fn, target, points, interfaces, pool, *, pool_private, park_entries=
                     result = _join(0, operands[0], target.cell_bits)
                 else:
                     result = _join(*operands, target.cell_bits)
+            elif op == "br_dec":
+                result = _expression("sub", instruction.dst.width, (operands[0], 1))
             elif instruction.dst is not None:
                 result = _expression(op, instruction.dst.width, tuple(operands))
             sequence = groups.get(origin, ())
@@ -650,22 +687,26 @@ def _values(fn, target, points, interfaces, pool, *, pool_private, park_entries=
                 marker = ("park", vid, gap)
                 register = machine.values[machine.form.operands[0].name]
                 if machine.op == "push":
-                    if state.read(register) != expected[value]:
+                    if state.read(locations[value]) != expected[value]:
                         _fail(fn, "V11(e)", f"push does not hold v{vid} at {origin}")
                     state.stack.append(marker)
                     parked[vid] = gap
                 else:
                     if not state.stack or state.stack.pop() != marker:
                         _fail(fn, "V11(e)", f"wrong symbolic park pop at {origin}")
-                    state.write(register, expected[value])
+                    for u in units(target, register) - units(target, locations[value]):
+                        state.cells[u] = ("unknown-park-clobber", origin, register)
+                    state.write(locations[value], expected[value])
                     del parked[vid]
                 for name in machine.form.clobbers:
                     state.write(name, ("unknown-park-clobber", origin, name))
             sequence = tuple(m for m in sequence if m._role != "park")
             before = {v: state.read(locations[v]) for v in sorted(points[origin] - defined, key=lambda v: v.id)
                       if v.id not in parked}
-            if op == "br" and not any(m.op == "br" for m in sequence):
+            if op == "br" and not any(m.op in ("br", "br_cmp", "br_bit") for m in sequence):
                 _fail(fn, "V4", f"missing conditional control flow at {origin}")
+            if op == "br_dec" and not any(m.op in ("br", "br_cmp", "br_dec") for m in sequence):
+                _fail(fn, "V4", f"missing dec-branch control flow at {origin}")
             if op == "jmp" and block.id in physical_blocks:
                 indices = [i for i, m in enumerate(fn.mir) if m._block == block.id and m._origin == origin]
                 if indices:
@@ -681,20 +722,26 @@ def _values(fn, target, points, interfaces, pool, *, pool_private, park_entries=
                     address = next(o for o in machine.form.operands if o.name == machine.form.bind["a"])
                     if op != wanted or address.space != instruction.meta["space"] or state.read(machine.values[address.name]) != operands[0]:
                         _fail(fn, "V6", f"indirect space/pointer differs from IR at {origin}")
-                    if op == "store" and state.read(machine.values[machine.form.bind["b"]]) != operands[1]:
-                        _fail(fn, "V6", f"indirect stored value differs from IR at {origin}")
-                if op == "br" and machine.op == "cmp":
+                    if op == "store":
+                        b_operand = next(o for o in machine.form.operands if o.name == machine.form.bind["b"])
+                        b_actual = machine.values[b_operand.name] if isinstance(b_operand, I) else state.read(machine.values[b_operand.name])
+                        if b_actual != operands[1]:
+                            _fail(fn, "V6", f"indirect stored value differs from IR at {origin}")
+                if op in ("br", "br_dec") and machine.op == "cmp":
                     bound = {}
                     declared = {o.name: o for o in machine.form.operands}
                     for key, name in machine.form.bind.items():
                         value = machine.values[name]
                         bound[key] = value if isinstance(declared[name], I) else state.read(value)
                     comparison = bound["a"], bound["b"], machine.form
-                if op == "br" and machine.op == "br":
+                if op in ("br", "br_dec") and machine.op == "br":
+                    expected_operands = (result, 0) if op == "br_dec" else tuple(operands)
+                    expected_cond = ("ne" if instruction.meta["cond"] == "nz" else "eq") if op == "br_dec" else instruction.meta["cond"]
+                    expected_width = instruction.dst.width if op == "br_dec" else instruction.args[0].width
                     if comparison is None:
                         flag,required=next(iter(machine.form.flags_read.items()))
-                        tested=operands[1] if operands[0]==0 else operands[0] if operands[1]==0 else None
-                        if instruction.meta["cond"] not in ("eq","ne") or tested is None or state.condition_values.get(flag)!=tested:
+                        tested=expected_operands[1] if expected_operands[0]==0 else expected_operands[0] if expected_operands[1]==0 else None
+                        if expected_cond not in ("eq","ne") or tested is None or state.condition_values.get(flag)!=tested:
                             _fail(fn,"V4",f"zero producer differs from IR comparison at {origin}")
                         destination=next(machine.values[o.name] for o in machine.form.operands if isinstance(o,T))
                         destination_block=edge(label_indices[destination],block.id)
@@ -702,7 +749,7 @@ def _values(fn, target, points, interfaces, pool, *, pool_private, park_entries=
                         other=edge(machine_index+1,block.id)
                         if {destination_block,other}!={canonical(instruction.meta["true"]),canonical(instruction.meta["false"])}:
                             _fail(fn,"V4",f"zero branch successors differ at {origin}")
-                        condition=instruction.meta["cond"]
+                        condition=expected_cond
                         if destination_block==canonical(instruction.meta["false"]):
                             condition="ne" if condition=="eq" else "eq"
                         elif destination_block!=canonical(instruction.meta["true"]):
@@ -712,16 +759,16 @@ def _values(fn, target, points, interfaces, pool, *, pool_private, park_entries=
                         state.machine(machine,origin)
                         continue
                     left, right, cmp_form = comparison
-                    if (left, right) == tuple(operands):
+                    if (left, right) == expected_operands:
                         mirrored = False
-                    elif (right, left) == tuple(operands):
+                    elif (right, left) == expected_operands:
                         mirrored = True
                     else:
                         _fail(fn, "V6", f"comparison operands differ from IR at {origin}")
                     flag, required = next(iter(machine.form.flags_read.items()))
                     semantic = cmp_form.flags_write[flag]
                     if semantic in _MSB0_FLAGS and (
-                            cmp_form.width != instruction.args[0].width
+                            cmp_form.width != expected_width
                             or not _branch_msb0(block, cmp_form.width)):
                         _fail(fn, "V10", f"comparison at {origin} lacks proof of zero high bits")
                     destination = next(machine.values[o.name] for o in machine.form.operands if isinstance(o, T))
@@ -731,17 +778,96 @@ def _values(fn, target, points, interfaces, pool, *, pool_private, park_entries=
                     if {destination_block,other}!={canonical(instruction.meta["true"]),canonical(instruction.meta["false"])}:
                         _fail(fn,"V6",f"branch successors differ at {origin}")
                     # Identical symbolic expressions cannot take different values.
-                    samples = ((0, 0), (1, 1)) if operands[0] == operands[1] else ((0, 0), (0, 1), (1, 0))
+                    sign = 1 << (cmp_form.width - 1)
+                    if expected_operands[0] == expected_operands[1]:
+                        samples = ((0, 0), (1, 1), (sign, sign))
+                    elif semantic in _MSB0_FLAGS:
+                        samples = ((0, 0), (0, 1), (1, 0))
+                    else:
+                        samples = ((0, 0), (0, 1), (1, 0), (0, sign), (sign, 0), (sign, 1))
                     for a, b in samples:
                         x, y = (b, a) if mirrored else (a, b)
                         taken = flag_value(semantic, "cmp", cmp_form.width, x, y, evaluate("cmp", cmp_form.width, x, y)) == required
-                        expected_taken = condition_holds(instruction.meta["cond"], a, b, instruction.args[0].width)
+                        expected_taken = condition_holds(expected_cond, a, b, expected_width)
                         if destination_block == canonical(instruction.meta["false"]):
                             expected_taken = not expected_taken
                         elif destination_block != canonical(instruction.meta["true"]):
                             _fail(fn, "V6", f"branch has wrong successor at {origin}")
                         if taken != expected_taken:
                             _fail(fn, "V4", f"branch condition differs from IR at {origin}")
+                elif op in ("br", "br_dec") and machine.op == "br_cmp":
+                    expected_operands = (result, 0) if op == "br_dec" else tuple(operands)
+                    expected_cond = ("ne" if instruction.meta["cond"] == "nz" else "eq") if op == "br_dec" else instruction.meta["cond"]
+                    expected_width = instruction.dst.width if op == "br_dec" else instruction.args[0].width
+                    bound = {}
+                    declared = {o.name: o for o in machine.form.operands}
+                    for key, name in machine.form.bind.items():
+                        value = machine.values[name]
+                        bound[key] = value if isinstance(declared[name], I) else state.read(value)
+                    left, right = bound["a"], bound["b"]
+                    if (left, right) == expected_operands:
+                        mirrored = False
+                    elif (right, left) == expected_operands:
+                        mirrored = True
+                    else:
+                        _fail(fn, "V6", f"fused comparison operands differ from IR at {origin}")
+                    destination = next(machine.values[o.name] for o in machine.form.operands if isinstance(o, T))
+                    destination_block = edge(label_indices[destination], block.id)
+                    machine_index = next(i for i, m in enumerate(fn.mir) if m is machine)
+                    other = edge(machine_index + 1, block.id)
+                    if {destination_block, other} != {canonical(instruction.meta["true"]), canonical(instruction.meta["false"])}:
+                        _fail(fn, "V6", f"branch successors differ at {origin}")
+                    sign = 1 << (machine.form.width - 1)
+                    samples = ((0, 0), (1, 1), (sign, sign)) if expected_operands[0] == expected_operands[1] else (
+                        (0, 0), (0, 1), (1, 0), (0, sign), (sign, 0), (sign, 1)
+                    )
+                    for a, b in samples:
+                        x, y = (b, a) if mirrored else (a, b)
+                        taken = condition_holds(machine.form.cond, x, y, machine.form.width)
+                        expected_taken = condition_holds(expected_cond, a, b, expected_width)
+                        if destination_block == canonical(instruction.meta["false"]):
+                            expected_taken = not expected_taken
+                        elif destination_block != canonical(instruction.meta["true"]):
+                            _fail(fn, "V6", f"branch has wrong successor at {origin}")
+                        if taken != expected_taken:
+                            _fail(fn, "V4", f"fused branch condition differs from IR at {origin}")
+                elif op == "br_dec" and machine.op == "br_dec":
+                    if state.read(machine.values[machine.form.bind["a"]]) != operands[0]:
+                        _fail(fn, "V6", f"dec-branch operand differs from IR at {origin}")
+                    destination = next(machine.values[o.name] for o in machine.form.operands if isinstance(o, T))
+                    destination_block = edge(label_indices[destination], block.id)
+                    machine_index = next(i for i, m in enumerate(fn.mir) if m is machine)
+                    other = edge(machine_index + 1, block.id)
+                    if {destination_block, other} != {canonical(instruction.meta["true"]), canonical(instruction.meta["false"])}:
+                        _fail(fn, "V6", f"dec-branch successors differ at {origin}")
+                    expected_taken = instruction.meta["cond"] == "nz"
+                    if destination_block == canonical(instruction.meta["false"]):
+                        expected_taken = not expected_taken
+                    elif destination_block != canonical(instruction.meta["true"]):
+                        _fail(fn, "V6", f"dec-branch has wrong successor at {origin}")
+                    if (machine.form.cond == "nz") != expected_taken:
+                        _fail(fn, "V4", f"dec-branch polarity differs from IR at {origin}")
+                elif op == "br" and machine.op == "br_bit":
+                    bound = {}
+                    declared = {o.name: o for o in machine.form.operands}
+                    for key, name in machine.form.bind.items():
+                        value = machine.values[name]
+                        bound[key] = value if isinstance(declared[name], I) else state.read(value)
+                    if (bound["a"], bound["b"]) != tuple(operands):
+                        _fail(fn, "V6", f"bit branch operands differ from IR at {origin}")
+                    destination = next(machine.values[o.name] for o in machine.form.operands if isinstance(o, T))
+                    destination_block = edge(label_indices[destination], block.id)
+                    machine_index = next(i for i, m in enumerate(fn.mir) if m is machine)
+                    other = edge(machine_index + 1, block.id)
+                    if {destination_block, other} != {canonical(instruction.meta["true"]), canonical(instruction.meta["false"])}:
+                        _fail(fn, "V6", f"branch successors differ at {origin}")
+                    expected_taken = instruction.meta["cond"] == "bit1"
+                    if destination_block == canonical(instruction.meta["false"]):
+                        expected_taken = not expected_taken
+                    elif destination_block != canonical(instruction.meta["true"]):
+                        _fail(fn, "V6", f"branch has wrong successor at {origin}")
+                    if (machine.form.cond == "bit1") != expected_taken:
+                        _fail(fn, "V4", f"bit branch polarity differs from IR at {origin}")
                 callee = interfaces[_callee_name(machine)] if machine.op == "call" else None
                 if op=="call" and callee is not None:
                     for actual,value in zip(callee["args"],operands):
@@ -753,10 +879,39 @@ def _values(fn, target, points, interfaces, pool, *, pool_private, park_entries=
                             _fail(fn,"V6",f"asm input differs at {origin}")
                 state.machine(machine, origin, callee)
                 if machine.op == "ret":
-                    return_arg = next((b.term.args[0] for b in function.blocks if b.term.op == "ret" and b.term.args), None)
-                    return_value = operands[0] if op == "ret" and operands else expected.get(return_arg)
-                    if return_arg is not None and state.read(function.abi["ret"]) != return_value:
-                        _fail(fn, "V7", f"wrong return value at {origin}")
+                    ret_locs = _ret_locs(function.abi)
+                    if op == "ret":
+                        ret_vals = [operands[idx] for idx in range(len(ret_locs))]
+                    else:
+                        ret_env = dict(expected)
+                        cur_bid = instruction.meta.get("target")
+                        seen_ret = set()
+                        ret_vals = None
+                        while cur_bid is not None and cur_bid not in seen_ret and cur_bid in ir_blocks:
+                            seen_ret.add(cur_bid)
+                            rb = ir_blocks[cur_bid]
+                            for rins in rb.instrs:
+                                rargs = [a.value if isinstance(a, Imm) else ret_env.get(a) for a in rins.args]
+                                if rins.op in ("mov", "const"):
+                                    ret_env[rins.dst] = rargs[0]
+                                elif rins.op in ("trunc", "hi"):
+                                    ret_env[rins.dst] = _piece(rargs[0], int(rins.op == "hi"), target.cell_bits)
+                                elif rins.op == "zext":
+                                    ret_env[rins.dst] = _join(0, rargs[0], target.cell_bits)
+                                elif rins.op == "pack":
+                                    ret_env[rins.dst] = _join(*rargs, target.cell_bits)
+                                elif rins.dst is not None:
+                                    ret_env[rins.dst] = _expression(rins.op, rins.dst.width, tuple(rargs))
+                            if rb.term.op == "ret":
+                                ret_vals = [ret_env.get(a) if isinstance(a, VReg) else a.value for a in rb.term.args]
+                                break
+                            cur_bid = rb.term.meta.get("target") if rb.term.op == "jmp" else None
+                        if ret_vals is None:
+                            ret_args = next((b.term.args for b in function.blocks if b.term.op == "ret" and b.term.args), ())
+                            ret_vals = [ret_env.get(ret_arg) for ret_arg in ret_args]
+                    for ret_loc, return_value in zip(ret_locs, ret_vals):
+                        if state.read(ret_loc) != return_value:
+                            _fail(fn, "V7", f"wrong return value at {origin}")
                     for name, value in preserved.items():
                         if state.read(name) != value:
                             _fail(fn, "V7", f"preserved register {name!r} changed at return")
@@ -841,7 +996,7 @@ def _verify(fn, target, config, interfaces, *, pool_private=False, callee_depths
                     for location,(value,hint) in zip(actual,declared):
                         if not isinstance(location,RegLoc) or location.name not in {r.name for r in (*target.regs,*target.aliases)} or location!=fn._locations[value] or (hint is not None and location.name!=hint):
                             _fail(fn,"V1",f"asm register/hint differs at {index}")
-                        if len(_ordered(target,location))*target.cell_bits!=value.width:
+                        if _width(target, location.name) != value.width:
                             _fail(fn,"V1",f"asm register width differs at {index}")
                         if value not in seen:
                             seen.add(value)
@@ -887,7 +1042,7 @@ def _verify(fn, target, config, interfaces, *, pool_private=False, callee_depths
     abi_memory = [loc for values in target.abi.arg_locs.values() for loc in values]
     abi_memory.extend(target.abi.ret_locs.values())
     for interface in interfaces.values():
-        abi_memory.extend((*interface["args"], interface["ret"]))
+        abi_memory.extend((*interface["args"], *_ret_locs(interface)))
     for space, address, count in fn.slots:
         if space not in config.spill_pool:
             _fail(fn, "V8", "slot without pool")

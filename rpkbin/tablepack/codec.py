@@ -42,10 +42,6 @@ _UNSET = object()
 _CORRUPT = "Corrupt or truncated tablepack blob"
 
 
-# ---------------------------------------------------------------------------
-# Input normalisation: rows (list of dicts) or columns (dict of sequences)
-# ---------------------------------------------------------------------------
-
 def _to_columns(data, names: list[str] | None) -> tuple[list[str], dict[str, list], int]:
     """Return (names, {name: values}, n_rows). ``names`` (from a schema) fixes order."""
     if isinstance(data, Mapping):
@@ -83,10 +79,6 @@ def _to_columns(data, names: list[str] | None) -> tuple[list[str], dict[str, lis
             cols[n].append(v)
     return names, cols, len(rows)
 
-
-# ---------------------------------------------------------------------------
-# Per-column plan: where its bits live in the shared flags integer
-# ---------------------------------------------------------------------------
 
 class _Plan:
     __slots__ = (
@@ -156,10 +148,6 @@ def _build_plans(schema: Schema, categories: dict[str, list]) -> tuple[list[_Pla
         plans.append(p)
     return plans, (offset + 7) // 8
 
-
-# ---------------------------------------------------------------------------
-# Value validation / single-value encode & decode
-# ---------------------------------------------------------------------------
 
 def _prep(p: _Plan, v):
     """Validate ``v`` against the column and return its normalised form."""
@@ -281,10 +269,6 @@ def _decode_value(p: _Plan, data: bytes, pos: int, base: int, limits: DecodeLimi
     raise AssertionError(k)
 
 
-# ---------------------------------------------------------------------------
-# Encode
-# ---------------------------------------------------------------------------
-
 def _encode_payload(cols: dict[str, list], n: int, schema: Schema,
                     embed: bool, warn: bool = True) -> bytes:
     categories = {
@@ -366,10 +350,6 @@ def _encode_payload(cols: dict[str, list], n: int, schema: Schema,
 def _wrap(payload: bytes, codec: int) -> bytes:
     return MAGIC + bytes([VERSION, codec]) + _compress.compress(payload, codec)
 
-
-# ---------------------------------------------------------------------------
-# Decode
-# ---------------------------------------------------------------------------
 
 def _read_payload(blob: bytes, schema: Schema | None, limits: DecodeLimits):
     """Parse the header. Returns (schema, plans, flag_bytes, n_rows, data, pos)."""
@@ -522,9 +502,6 @@ def _decode_columns(plans: list[_Plan], flag_bytes: int, n_rows: int,
     except (IndexError, struct.error, ValueError, OverflowError) as e:
         raise ValueError(f"{_CORRUPT}: {e}") from None
 
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
 
 def pack(data, schema: Schema | None = None, *, embed_schema: bool = True,
          compress: str | None = "auto", verify: bool = False) -> bytes:

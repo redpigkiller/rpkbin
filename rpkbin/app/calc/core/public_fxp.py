@@ -65,8 +65,7 @@ def _array_source(source, *, raw):
 
 def _make_array(raw, spec):
     array = RpkFixedArray.__new__(RpkFixedArray)
-    # Initialize via APyTypes' serialized representation, which preserves
-    # rank zero and empty trailing dimensions as well as the subclass.
+    # Ref: ADR-0007 — initialize via __setstate__ to preserve rank-0/empty dims & subclass
     array.__setstate__((spec.apy_bits, spec.apy_int_bits, list(raw.shape),
                         raw.reshape(-1).tolist()))
     array.is_unsigned = not spec.signed

@@ -34,6 +34,30 @@ def _number(name, value, low, high=None):
 
 _IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
 _ROLE_VALUES = ("internal", "input", "output", "inout", "flag")
+_BUILTIN_DIRECTIVES = frozenset(
+    {
+        "org",
+        "cell",
+        "db",
+        "byte",
+        "dw",
+        "word",
+        "space",
+        "ds",
+        "align",
+        "if",
+        "ifdef",
+        "ifndef",
+        "elif",
+        "elsif",
+        "elseif",
+        "else",
+        "endif",
+        "include",
+        "equ",
+        "set",
+    }
+)
 
 
 def _memory_regions(regions, size):
@@ -82,6 +106,8 @@ class AssemblerDialect:
     source_encodings: tuple[str, ...] = ("utf-8-sig",)
     endian: str | None = None
     case_sensitive_names: bool = True
+    noop_directives: tuple[str, ...] = ()
+    undefined_if_as_zero: bool = False
 
     def __post_init__(self):
         for field_name in (
@@ -94,6 +120,7 @@ class AssemblerDialect:
             "allow_dotless_directives",
             "allow_slash_division",
             "case_sensitive_names",
+            "undefined_if_as_zero",
         ):
             value = getattr(self, field_name)
             if type(value) is not bool:
@@ -161,6 +188,42 @@ class AssemblerDialect:
                     f"source_encodings={self.source_encodings!r}: unknown encoding {item!r}"
                 ) from error
         object.__setattr__(self, "source_encodings", encodings)
+        if not isinstance(self.noop_directives, _Sequence) or isinstance(
+            self.noop_directives, (str, bytes, bytearray)
+        ):
+            _error(
+                "noop_directives",
+                self.noop_directives,
+                "sequence of directive names",
+            )
+        normalized_noops: list[str] = []
+        seen_noops: set[str] = set()
+        for item in self.noop_directives:
+            if (
+                not isinstance(item, str)
+                or re.fullmatch(rf"\.?{_IDENTIFIER}", item) is None
+            ):
+                _error(
+                    "noop_directives",
+                    self.noop_directives,
+                    "identifier directive names with optional leading '.'",
+                )
+            bare = item.removeprefix(".").lower()
+            if bare in _BUILTIN_DIRECTIVES:
+                _error(
+                    "noop_directives",
+                    item,
+                    "non-built-in directive name (cannot shadow built-in directives)",
+                )
+            if bare in seen_noops:
+                _error(
+                    "noop_directives",
+                    self.noop_directives,
+                    "unique case-insensitive directive names",
+                )
+            seen_noops.add(bare)
+            normalized_noops.append(bare)
+        object.__setattr__(self, "noop_directives", tuple(normalized_noops))
 
 
 _DEFAULT_DIALECT = AssemblerDialect()

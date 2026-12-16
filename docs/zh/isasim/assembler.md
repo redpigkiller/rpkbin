@@ -31,6 +31,8 @@ dialect = AssemblerDialect(
     source_encodings=("utf-8-sig",),
     endian=None,
     case_sensitive_names=True,
+    noop_directives=(),
+    undefined_if_as_zero=False,
 )
 image = assemble(
     mcu,
@@ -41,6 +43,8 @@ image = assemble(
     defines=None,
     endian=None,
     case_sensitive_names=None,
+    undefined_if_as_zero=None,
+    external_symbols=None,
 )
 image = Assembly.load(mcu, path)
 image = Assembly.from_external(
@@ -86,7 +90,7 @@ Operand(signed: bool = False, relative: str | None = None, names: Mapping[str, i
 | `signed` | `bool` | `False` | 將欄位數值以二補數有號整數編碼，而非無號原始整數。 |
 | `relative` | `str \| None` | `None` | 設為 `"pc"` 或 `"next_pc"` 時，組譯輸入為絕對目標 cell 位址，組譯器會編碼相對於該基準的有號位移，不依 PC 位寬環繞。 |
 | `names` | `Mapping[str, int] \| None` | `None` | 將非空名稱記號（不含空白與逗號，例如 `r0.3`）對應至縮放／偏移後範圍內的整數；支援多對一別名，反組譯時會還原為首個宣告名稱。 |
-| `range` | `tuple[int, int] \| None` | `None` | 在位址配置階段檢查的閉區間 `(lo, hi)` 邏輯值篩選條件（不可依賴標籤）。 |
+| `range` | `tuple[int, int] \| None` | `None` | 閉區間 `(lo, hi)` 邏輯值篩選條件。語法比對後僅剩單一候選指令／偽指令時延後至 Pass 2 檢查（可引用標籤）；多候選需消歧時仍於 Pass 1 配置階段求值。 |
 | `scale` | `int` | `1` | 正整數縮放倍率（`>= 1`）。組譯時檢查 `(value - bias) % scale == 0` 並編碼為 `(value - bias) // scale`，反組譯還原為 `raw * scale + bias`（搭配 `relative` 時於計算相對差值後套用）。 |
 | `bias` | `int` | `0` | 搭配 `scale` 使用的整數偏移量。 |
 | `fixed` | `int \| None` | `None` | 零寬度欄位（不可命名為 pattern 字母）：驗證運算式結果須等於此常數且編碼 0 位元。 |
@@ -113,6 +117,8 @@ Operand(signed: bool = False, relative: str | None = None, names: Mapping[str, i
 | `source_encodings` | `("utf-8-sig",)` | 讀取 `.asm` 與 `.include` 檔案的編碼／fallback 順序（例如 `("utf-8-sig", "cp950")`）。 |
 | `endian` | `None` | 當呼叫端未覆寫（`endian=None`）時套用的 MCU 預設位元組序（`"little"` / `"big"`）。 |
 | `case_sensitive_names` | `True` | 當呼叫端未覆寫（`case_sensitive_names=None`）時套用的 MCU 預設大小寫區分設定。 |
+| `noop_directives` | `()` | 白名單無作用指示詞名稱（正規化為小寫無點號識別字，不可與內建指示詞衝突）；命中時略過並保留原始行號與 `.include` 支援（依 `allow_dotless_directives` 決定前導 `.` 是否可省，未列於白名單者仍 fail-closed 報錯）。 |
+| `undefined_if_as_zero` | `False` | 設為 `True` 時，僅在 `.if` / `.elif` / `.elsif` / `.elseif` 條件運算式將未定義名稱視為 `0`（`.ifdef` / `.ifndef` / `defined(...)`、運算元、資料指示詞、`.org` 與 `EQU`/`.set` 仍維持 fail-closed）。可於 `assemble(..., undefined_if_as_zero=...)` 逐次覆寫。 |
 
 ## 原始碼語法
 
@@ -224,7 +230,7 @@ halted 2
 | `Assembly.from_external(mcu, *, cells, sources, main_key, records=(), symbols=None, constants=None, case_sensitive_names=True)` | `Assembly` | 由外部工具鏈的 cell、原始碼與 `SourceRecord` 建立並驗證 `"isasim-external-1"` `Assembly`。 |
 | `Assembly.load(mcu, path)` | `Assembly` | 驗證格式、SHA-256 摘要、ISA 指紋與重建後內容的一致性。 |
 
-不含前處理指示詞且 `defines`、`endian` 與 `case_sensitive_names=True` 皆為預設值時，輸出格式為 `"isasim-assembly-1"`。只要包含前處理指示詞、非空 `defines`、明確的 `endian` 或 `case_sensitive_names=False`，輸出格式即為 `"isasim-assembly-2"`（額外保存 `"sources"`、`"main"`、`"sources_sha256"`、`"options"`、`"includes"` 與 `"constants"`）。外部工具鏈可透過 `Assembly.from_external()` 產生 `"isasim-external-1"` bundle（保存 `"main"`、`"sources"`、`"sources_sha256"`、`"options": {"case_sensitive_names": ...}`、`"cells"`、`"symbols"`、`"constants"` 與 `"lines"`），建構時會驗證非空 `cells`/`sources`、`main_key in sources`、嚴格 `int`/`bool` 型別、不重疊且與 `cells` 及來源行數一致的 `SourceRecord`，以及在 `case_sensitive_names=False` 時檢查 `symbols` 與 `constants` 跨集合不重複。`Assembly.load()` 對三種格式都會檢查內部一致性與 ISA 指紋相容性（`load_mcu()` 會將 MCU 描述檔位元組納入指紋計算，但描述檔自行匯入的輔助模組內容不計入其中）。
+不含前處理指示詞且 `defines`、`external_symbols`、`undefined_if_as_zero=False`、`endian` 與 `case_sensitive_names=True` 皆為預設值時，輸出格式為 `"isasim-assembly-1"`。只要包含前處理指示詞、非空 `defines` 或 `external_symbols`、非預設 `undefined_if_as_zero`、明確的 `endian` 或 `case_sensitive_names=False`，輸出格式即為 `"isasim-assembly-2"`（額外保存 `"sources"`、`"main"`、`"sources_sha256"`、`"options"`、`"includes"` 與 `"constants"`）。傳入 `assemble(..., external_symbols=...)` 可注入外部弱預綁符號字典（`defines` 與 `.asm` 本地標籤／`EQU`／`.set` 永遠優先且不報 `duplicate name`，layout 運算式引用未確定／受限本地標籤時可回退查詢，不進入前處理條件或 `Assembly.symbols`/`constants`，非空時一併寫入 `options`）。外部工具鏈可透過 `Assembly.from_external()` 產生 `"isasim-external-1"` bundle（保存 `"main"`、`"sources"`、`"sources_sha256"`、`"options": {"case_sensitive_names": ...}`、`"cells"`、`"symbols"`、`"constants"` 與 `"lines"`），建構時會驗證非空 `cells`/`sources`、`main_key in sources`、嚴格 `int`/`bool` 型別、不重疊且與 `cells` 及來源行數一致的 `SourceRecord`，以及在 `case_sensitive_names=False` 時檢查 `symbols` 與 `constants` 跨集合不重複。`Assembly.load()` 對三種格式都會檢查內部一致性與 ISA 指紋相容性（`load_mcu()` 會將 MCU 描述檔位元組納入指紋計算，但描述檔自行匯入的輔助模組內容不計入其中）。
 
 ### 範例 2：檢查 `SourceRecord` 與來源斷點
 

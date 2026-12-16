@@ -90,8 +90,7 @@ class _JobControls:
             if receipt is not None:
                 return receipt
             proc, was_waiting = a.process, a.status is JobStatus.WAITING_INPUT
-        # The transport write can block for its full deadline; never hold the
-        # event lock meanwhile, or output, status and clock events stall.
+        # Ref: ADR-0001 — never hold _events_lock across blocking transport writes
         data = text + ("\n" if newline and not text.endswith("\n") else "")
         try:
             data.encode(self.encoding)
@@ -219,8 +218,7 @@ class _JobControls:
             cancelled = False
             with guard:
                 if a.status is JobStatus.PENDING and not a.reserved:
-                    # Block scheduler reservation before releasing its condition;
-                    # perform callbacks only after that condition is released.
+                    # Ref: ADR-0001 — block reservation under _cond; run callbacks after release
                     a.status = JobStatus.CANCELLED
                     cancelled = True
             if cancelled:

@@ -42,11 +42,11 @@ class _ArchiveReaderQueries:
         snapshot.setdefault("capabilities", source_capabilities(kind).snapshot(
             can_rerun=kind == "process" and bool(snapshot.get("can_rerun"))))
         snapshot["verified"] = verified
-        if not verified and (self._writer is None or self._closed or self.error):
-            # Keep the original verdict and all evidence on disk. An unverified
-            # read must not present a complete Flow as a confirmed success.
-            if (flow := snapshot.get("flow")) and flow.get("complete"):
-                flow["complete"] = False
+        # Ref: ADR-0004 — unverified reads must not claim confirmed complete Flow
+        if not verified and (self._writer is None or self._closed or self.error) and (
+            (flow := snapshot.get("flow")) and flow.get("complete")
+        ):
+            flow["complete"] = False
         return snapshot
 
     @staticmethod
