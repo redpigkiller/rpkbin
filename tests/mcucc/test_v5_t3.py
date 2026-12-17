@@ -57,10 +57,13 @@ def test_t3_one_byte_encoding_capacity():
     assert all(len(code) == 1 and 0 <= code[0] < 256 for code in codes)
 
 
-def test_t3_check_forms_and_mutated_sim(capsys):
+@pytest.mark.parametrize("mode", ("cli", "mutated"))
+def test_t3_check_forms_and_mutated_sim(mode, capsys):
+    if mode == "cli":
+        assert _main(["check-forms", str(TARGET_FILE)]) == 0
+        assert "verified: forms" in capsys.readouterr().out
+        return
     target, _, _ = toy("t3", 16)
-    assert _main(["check-forms", str(TARGET_FILE)]) == 0
-    assert "verified: forms" in capsys.readouterr().out
     from machine import verified
 
     forms = tuple(replace(form, flags_write={**form.flags_write, "C": "nborrow"})
