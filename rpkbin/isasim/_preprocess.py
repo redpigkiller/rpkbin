@@ -166,11 +166,7 @@ def _constant_or_set(
     if match is None or kind is None:
         return None
     name, expr = match.groups()
-    expr = expr.strip()
-    if dialect.allow_const_hash_prefix and expr.startswith("#"):
-        stripped = expr[1:].strip()
-        expr = stripped if stripped else "#"
-    return kind, name, expr
+    return kind, name, expr.strip()
 
 
 def _constant(text: str, dialect: AssemblerDialect = _DEFAULT_DIALECT):
@@ -382,6 +378,13 @@ def _tokenize_expression(
             elif ch in "+-~" or (conditional and ch == "!"):
                 tokens.append(("OP", ch))
                 offset += 1
+            elif ch == "#":
+                if not dialect.allow_const_hash_prefix or (
+                    tokens and tokens[-1] == ("OP", "#")
+                ):
+                    context.fail(f"invalid {kind_label} near {text[offset:]!r}")
+                tokens.append(("OP", "#"))
+                offset += 1
             elif ch.isalpha() or ch == "_":
                 end = offset
                 while end < length and (text[end].isalnum() or text[end] == "_"):
@@ -486,6 +489,7 @@ _PREFIX = {
     "+": _ast.UAdd,
     "-": _ast.USub,
     "~": _ast.Invert,
+    "#": _ast.UAdd,
     "not": _ast.Not,
     "!": _ast.Not,
 }
@@ -499,6 +503,7 @@ class _ExpressionParser:
         dialect: AssemblerDialect,
         *,
         conditional: bool = False,
+        allow_leading_hash: bool = True,
     ):
         self.context = context
         self.conditional = conditional
@@ -508,6 +513,8 @@ class _ExpressionParser:
             context.fail(f"empty {self.kind_label}")
         if len(cleaned) > 4096:
             context.fail(f"{self.kind_label} too long")
+        if not allow_leading_hash and cleaned.startswith("#"):
+            context.fail(f"invalid {self.kind_label} near {cleaned!r}")
         self.tokens = _tokenize_expression(
             cleaned, context, dialect, conditional=conditional
         )
@@ -636,9 +643,14 @@ def _parse_expression(
     dialect: AssemblerDialect = _DEFAULT_DIALECT,
     *,
     conditional: bool = False,
+    allow_leading_hash: bool = True,
 ):
     return _ExpressionParser(
-        text, context, dialect, conditional=conditional
+        text,
+        context,
+        dialect,
+        conditional=conditional,
+        allow_leading_hash=allow_leading_hash,
     ).parse()
 
 

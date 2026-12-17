@@ -1695,3 +1695,220 @@ def test_external_symbols_priority_layout_fallback_validation_and_bundle(tmp_pat
 
     with pytest.raises(isa.AssemblyError, match="conflicts with alpha-leading hex"):
         isa.assemble(mcu_hex, "HLT", external_symbols={"FFh": 1})
+
+
+def test_hash_prefix_in_expressions_and_directives():
+    def _make_mcu(*, allow_hash: bool) -> isa.MCU:
+        m = _base_mcu(f"hash_expr_{int(allow_hash)}", cell_bits=8, size=64)
+        m.dialect(
+            allow_const_hash_prefix=allow_hash,
+            current_addr_symbol=".",
+            char_literals=True,
+            endian="little",
+        )
+
+        @m.instr("0001 0000 xxxxxxxx", syntax="OP dp, #{x}", cycles=1)
+        def op_imm(st, x):
+            st.reg["v"] = x
+
+        @m.instr("0010 0000 aaaaaaaa", syntax="LD r0, {a}", cycles=1)
+        def ld_dir(st, a):
+            st.reg["v"] = a
+
+        @m.instr("0011 0000 iiiiiiii", syntax="LD r0, #{i}", cycles=1)
+        def ld_imm(st, i):
+            st.reg["v"] = i
+
+        @m.instr("1111 0000", syntax="HLT", cycles=1)
+        def hlt(st):
+            st.halt("done")
+
+        return m
+
+    mcu_on = _make_mcu(allow_hash=True)
+    src = (
+        "label:\n"
+        "HLT\n"
+        "NAME = (#. - label)\n"
+        "SUM = (#0x10 + #0x20)\n"
+        "NEG EQU #-10\n"
+        "CHR = #'A'\n"
+        "IND EQU #0x15\n"
+        ".if #1 == 1 && (#0x10 + #0x20) == 0x30\n"
+        ".db #0x12, #0x34\n"
+        ".dw #0x1234\n"
+        ".cell #0x55\n"
+        ".endif\n"
+        "OP dp, #(#. - label)\n"
+        "LD r0, #0x10 + #0x20\n"
+        "LD r0, IND\n"
+        ".org #0x20\n"
+        ".space #2, #0xAA\n"
+        ".align #4, #0xBB\n"
+    )
+    img = isa.assemble(mcu_on, src, filename="hash_on.asm")
+    assert img.constants == {
+        "NAME": 1,
+        "SUM": 0x30,
+        "NEG": -10,
+        "CHR": ord("A"),
+        "IND": 0x15,
+    }
+    assert img.cells == {
+        0: 0xF0,
+        1: 0x12,
+        2: 0x34,
+        3: 0x34,
+        4: 0x12,
+        5: 0x55,
+        6: 0x10,
+        7: 6,
+        8: 0x30,
+        9: 0x30,
+        10: 0x20,
+        11: 0x15,
+        0x20: 0xAA,
+        0x21: 0xAA,
+        0x22: 0xBB,
+        0x23: 0xBB,
+    }
+
+    # Invalid # forms must still fail closed when allow_const_hash_prefix=True
+    for bad in (
+        "NAME = #\nHLT\n",
+        "NAME = ##10\nHLT\n",
+        "NAME = # #10\nHLT\n",
+        "C EQU ##10\nHLT\n",
+        ".db #\nHLT\n",
+        "NAME = (#)\nHLT\n",
+        "NAME = 1 # 2\nHLT\n",
+        ".if defined(#FOO)\nHLT\n.endif\n",
+        ".ifdef #FOO\nHLT\n.endif\n",
+        "OP dp, ##10\nHLT\n",
+    ):
+        with pytest.raises(isa.AssemblyError):
+            isa.assemble(mcu_on, bad, filename="hash_bad.asm")
+
+    # When allow_const_hash_prefix=False, all # expression/directive forms must fail
+    mcu_off = _make_mcu(allow_hash=False)
+    for denied in (
+        "label:\nHLT\nNAME = (#. - label)\n",
+        "NAME = (#0x10 + #0x20)\nHLT\n",
+        "C EQU #0x10\nHLT\n",
+        ".db #0x12\nHLT\n",
+        ".dw #0x1234\nHLT\n",
+        "label:\nOP dp, #(#. - label)\nHLT\n",
+    ):
+        with pytest.raises(isa.AssemblyError):
+            isa.assemble(mcu_off, denied, filename="hash_off.asm")
+
+
+def test_hash_prefix_preserves_instruction_disambiguation():
+    mcu = _base_mcu("hash_disambig", cell_bits=16, size=64)
+    mcu.dialect(allow_const_hash_prefix=True, current_addr_symbol=".")
+
+    @mcu.instr("0001 0000 aaaaaaaa", syntax="OP @{a}", name="op_ind", cycles=1)
+    def op_ind(st, a):
+        st.reg["v"] = a
+
+    @mcu.instr("0010 0000 aaaaaaaa", syntax="OP @#{a}", name="op_imm_ind", cycles=1)
+    def op_imm_ind(st, a):
+        st.reg["v"] = a
+
+    @mcu.instr("0011 wwww vvvvvvvv", syntax="SET {w}, {v}", name="set_dir", cycles=1)
+    def set_dir(st, w, v):
+        st.reg["v"] = (w << 8) | v
+
+    @mcu.instr("0100 wwww vvvvvvvv", syntax="SET #{w}, #{v}", name="set_imm", cycles=1)
+    def set_imm(st, w, v):
+        st.reg["v"] = (w << 8) | v
+
+    @mcu.instr("0101 0000 aaaaaaaa", syntax="LD r0, {a}", name="ld_dir", cycles=1)
+    def ld_dir(st, a):
+        st.reg["v"] = a
+
+    @mcu.instr("0110 0000 iiiiiiii", syntax="LD r0, #{i}", name="ld_imm", cycles=1)
+    def ld_imm(st, i):
+        st.reg["v"] = i
+
+    @mcu.instr(
+        "0111 0000 aaaaaaaa",
+        syntax=("ALIAS @{a}", "ALIAS @#{a}"),
+        name="alias_op",
+        cycles=1,
+    )
+    def alias_op(st, a):
+        st.reg["v"] = a
+
+    @mcu.instr(
+        "1000 wwww vvvvvvvv",
+        syntax=("MSET {w}, {v}", "MSET #{w}, #{v}"),
+        name="mset_op",
+        cycles=1,
+    )
+    def mset_op(st, w, v):
+        st.reg["v"] = (w << 8) | v
+
+    @mcu.instr("1111 0000 0000 0000", syntax="HLT", cycles=1)
+    def hlt(st):
+        st.halt("done")
+
+    mcu.pseudo("PS {x}", "LD r0, {x}", operands={"x": isa.Operand(range=(0, 255))})
+    mcu.pseudo("PS #{x}", "LD r0, #{x}", operands={"x": isa.Operand(range=(0, 255))})
+
+    src = (
+        "start:\n"
+        "C EQU #0x15\n"
+        "OP @0x12\n"
+        "OP @#0x12\n"
+        "OP @#(#. - start)\n"
+        "SET 1, 2\n"
+        "SET #1, #2\n"
+        "SET #(#1 + #1), #(#2 + #1)\n"
+        "LD r0, 0x10\n"
+        "LD r0, #0x10\n"
+        "LD r0, (#0x10 + #0x20)\n"
+        "LD r0, C\n"
+        "ALIAS @0x34\n"
+        "ALIAS @#0x34\n"
+        "ALIAS @#(#. - start)\n"
+        "MSET 3, 4\n"
+        "MSET #3, #4\n"
+        "PS 0x05\n"
+        "PS #0x05\n"
+        "HLT\n"
+    )
+    img = isa.assemble(mcu, src, filename="disambig.asm")
+    assert img.cells == {
+        0: 0x1012,
+        1: 0x2012,
+        2: 0x2002,
+        3: 0x3102,
+        4: 0x4102,
+        5: 0x4203,
+        6: 0x5010,
+        7: 0x6010,
+        8: 0x5030,
+        9: 0x5015,
+        10: 0x7034,
+        11: 0x7034,
+        12: 0x700C,
+        13: 0x8304,
+        14: 0x8304,
+        15: 0x5005,
+        16: 0x6005,
+        17: 0xF000,
+    }
+
+    # Mixed or double-# instruction operands must fail closed
+    for bad in (
+        "SET #1, 2\n",
+        "SET 1, #2\n",
+        "MSET #3, 4\n",
+        "ALIAS @##0x34\n",
+        "LD r0, ##0x10\n",
+        "OP @##0x12\n",
+        "PS ##0x05\n",
+    ):
+        with pytest.raises(isa.AssemblyError):
+            isa.assemble(mcu, bad, filename="disambig_bad.asm")

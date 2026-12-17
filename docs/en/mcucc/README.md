@@ -52,7 +52,7 @@ python -m rpkbin.mcucc verify rpkbin/mcucc/examples/program.py.txt --target rpkb
 Output:
 
 ```text
-python -m rpkbin.mcucc 0.7.0
+python -m rpkbin.mcucc 0.7.1
 c9 skipped: out_of_space=0 ret_not_fit=0
 verified: forms
 {"functions": {"add2": {"bytes": 2, "clobbers": ["a", "b"], "slots": [], "findings": [], "verified": true}}}

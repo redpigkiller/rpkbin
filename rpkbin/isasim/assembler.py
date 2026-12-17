@@ -173,8 +173,16 @@ class _Source:
     def locate(self, location):
         self.filename, self.line, _, self.chain = location
 
-    def expression(self, text, stack=(), *, without_labels=False):
-        node = _parse_expression(text, self, self.dialect, conditional=False)
+    def expression(
+        self, text, stack=(), *, without_labels=False, allow_leading_hash=True
+    ):
+        node = _parse_expression(
+            text,
+            self,
+            self.dialect,
+            conditional=False,
+            allow_leading_hash=allow_leading_hash,
+        )
         return self._evaluate(node, stack, without_labels)
 
     def _evaluate(self, node, stack, without_labels, *, conditional=False):
@@ -504,7 +512,9 @@ def _filter_real_candidates(candidates, source, rejections, *, check_range):
             if not (need_fixed or need_range):
                 continue
             try:
-                value = source.expression(argument, without_labels=True)
+                value = source.expression(
+                    argument, without_labels=True, allow_leading_hash=False
+                )
             except AssemblyError as error:
                 rejections.append(f"{ins['name']}: {error}")
                 break
@@ -534,7 +544,9 @@ def _filter_pseudo_candidates(candidates, source, rejections):
             if operand.range is None and operand.fixed is None:
                 continue
             try:
-                value = source.expression(arguments[field], without_labels=True)
+                value = source.expression(
+                    arguments[field], without_labels=True, allow_leading_hash=False
+                )
             except AssemblyError as error:
                 rejections.append(f"pseudo {pseudo['syntax']!r}: {error}")
                 break
@@ -602,7 +614,13 @@ def _expand_statement(text, template_index, pseudo_index, source, depth=0):
                 arguments[letter] = value
             else:
                 try:
-                    _parse_expression(argument, source, source.dialect, conditional=False)
+                    _parse_expression(
+                        argument,
+                        source,
+                        source.dialect,
+                        conditional=False,
+                        allow_leading_hash=False,
+                    )
                 except AssemblyError as error:
                     rejections.append(f"{ins['name']}: {error}")
                     break
@@ -645,7 +663,13 @@ def _expand_statement(text, template_index, pseudo_index, source, depth=0):
                 or operand.ignored
             ):
                 try:
-                    _parse_expression(argument, source, source.dialect, conditional=False)
+                    _parse_expression(
+                        argument,
+                        source,
+                        source.dialect,
+                        conditional=False,
+                        allow_leading_hash=False,
+                    )
                 except AssemblyError as error:
                     rejections.append(f"pseudo {pseudo['syntax']!r}: {error}")
                     break
@@ -743,7 +767,7 @@ def _encode(ins, arguments, addr, size, source, *, stmt_addr=None):
         if op._is_zero_width and key in arguments:
             argument = arguments[key]
             if isinstance(argument, str):
-                value = source.expression(argument)
+                value = source.expression(argument, allow_leading_hash=False)
                 if op.fixed is not None and value != op.fixed:
                     source.fail(f"operand {key}={value} must equal {op.fixed}")
                 if op.range is not None:
@@ -755,7 +779,11 @@ def _encode(ins, arguments, addr, size, source, *, stmt_addr=None):
         width = ins["compiled"].count(letter)
         op = ins.get("operands", {}).get(letter, Operand())
         argument = arguments[letter]
-        value = source.expression(argument) if isinstance(argument, str) else argument
+        value = (
+            source.expression(argument, allow_leading_hash=False)
+            if isinstance(argument, str)
+            else argument
+        )
         if op.relative is not None:
             if not 0 <= value < size:
                 source.fail(f"target {value} outside program range 0..{size - 1}")
@@ -1347,7 +1375,7 @@ class Assembly:
                     self._entry_files.append(context.filename)
             else:
                 for expr, op, field_name in extra_exprs:
-                    value = context.expression(expr)
+                    value = context.expression(expr, allow_leading_hash=False)
                     if op is not None:
                         if op.fixed is not None and value != op.fixed:
                             context.fail(

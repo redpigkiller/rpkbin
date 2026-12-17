@@ -1,6 +1,6 @@
 # `rpkbin.mcucc` Reference
 
-Compiles a narrowed, static-typed Python subset (`rpkbin.mcucc.lang`) into custom MCU assembly, verifies `V1`–`V11` safety properties on every compile, and differentially tests behavior against an `isasim` `SIM`. Requires **Python >= 3.11** (uses AST `feature_version=(3, 11)`). Current package version: `0.7.0`.
+Compiles a narrowed, static-typed Python subset (`rpkbin.mcucc.lang`) into custom MCU assembly, verifies `V1`–`V11` safety properties on every compile, and differentially tests behavior against an `isasim` `SIM`. Requires **Python >= 3.11** (uses AST `feature_version=(3, 11)`). Current package version: `0.7.1`.
 
 ## Public API
 

@@ -108,7 +108,7 @@ Every pattern field placeholder must appear once in each `syntax` entry, and eve
 | `allow_alpha_leading_hex` | `False` | Deterministically parse `[A-Fa-f][0-9A-Fa-f_]*[hH]` (such as `#FFh`, `#ffh`, `DEADh`) as hex literals alongside `0xFF` (requires `suffix_radix=True`; rejects symbol/label/constant/`-D` declarations using matching names). |
 | `prefix_radix` | `False` | Enable prefix radix literals (`$FF` hex, `%1010` binary). |
 | `char_literals` | `False` | Enable single-quoted ASCII character literals (`'A'`, `'\n'`, `'\x41'`). |
-| `allow_const_hash_prefix` | `False` | Allow an optional `#` prefix on the right-hand side of constant definitions (`FOO EQU #10h`). |
+| `allow_const_hash_prefix` | `False` | Allow `#` as a no-op immediate operand prefix in expressions (`FOO EQU #10h`, `NAME = (#. - label)`, `.db #0x12`, `.dw #0x1234`, `OP dp, #(#. - label)`). Bare outermost leading `#` remains disallowed in instruction/pseudo operands to preserve template disambiguation. |
 | `allow_double_eq_const` | `False` | Enable `NAME == expr` constant definitions. |
 | `allow_dotless_directives` | `False` | Allow omitting the leading `.` on directives (`ORG`, `DB`, `DW`, `DS`, `BYTE`, `WORD`, `ALIGN`, `EQU`, `SET`, `INCLUDE`, `IF`, `ELSIF`, `ELIF`, `ELSE`, `ENDIF`, `IFDEF`, `IFNDEF`). |
 | `allow_slash_division` | `False` | Enable `/` integer division truncating toward zero (coexists with `//` floor division unless `"//"` is configured in `comment_prefixes`). |

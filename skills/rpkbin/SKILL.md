@@ -5,7 +5,7 @@ description: Use when writing Python scripts, CLI workflows, tests, or IC verifi
 
 # `rpkbin` Toolkit Usage Guide
 
-`rpkbin` (`0.7.0`) provides modular libraries (`rpkbin.*`) and local engineering apps (`rpkbin.app.*`) targeting **Python >= 3.11** offline environments (**Linux RHEL 8.8** compatible except Desktop `rpk-calc`).
+`rpkbin` (`0.7.1`) provides modular libraries (`rpkbin.*`) and local engineering apps (`rpkbin.app.*`) targeting **Python >= 3.11** offline environments (**Linux RHEL 8.8** compatible except Desktop `rpk-calc`).
 
 ## Module Router
 

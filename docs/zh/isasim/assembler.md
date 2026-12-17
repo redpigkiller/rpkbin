@@ -108,7 +108,7 @@ Operand(signed: bool = False, relative: str | None = None, names: Mapping[str, i
 | `allow_alpha_leading_hex` | `False` | 決定性將 `[A-Fa-f][0-9A-Fa-f_]*[hH]`（例如 `#FFh`、`#ffh`、`DEADh`）與 `0xFF` 一併解析為十六進位字面（需同時啟用 `suffix_radix=True`，且會明確拒絕同名標籤／常數／`.set`／`-D` 符號以避免歧義）。 |
 | `prefix_radix` | `False` | 啟用前綴進位字面（`$FF` 十六進位、`%1010` 二進位）。 |
 | `char_literals` | `False` | 啟用單引號 ASCII 字元字面（`'A'`、`'\n'`、`'\x41'`）。 |
-| `allow_const_hash_prefix` | `False` | 允許常數定義右側加上可選 `#` 前綴（`FOO EQU #10h`）。 |
+| `allow_const_hash_prefix` | `False` | 允許 `#` 作為運算式內的無作用立即值前綴（例如 `FOO EQU #10h`、`NAME = (#. - label)`、`.db #0x12`、`.dw #0x1234`、`OP dp, #(#. - label)`）；指令／偽指令運算元的最外層裸前導 `#` 仍維持禁止以保留語法模板消歧。 |
 | `allow_double_eq_const` | `False` | 啟用 `NAME == expr` 常數定義。 |
 | `allow_dotless_directives` | `False` | 允許省略指示詞前導點號（`ORG`、`DB`、`DW`、`DS`、`BYTE`、`WORD`、`ALIGN`、`EQU`、`SET`、`INCLUDE`、`IF`、`ELSIF`、`ELIF`、`ELSE`、`ENDIF`、`IFDEF`、`IFNDEF`）。 |
 | `allow_slash_division` | `False` | 啟用向零截斷的整數除法 `/`（與 `//` 向下整數除法並存；若 `comment_prefixes` 含 `"//"`，同行 `//` 會優先作為註解）。 |

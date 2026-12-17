@@ -1,6 +1,6 @@
 # rpkbin
 
-> Modular IC design, modeling, and verification toolkit (`0.7.0`) targeting Python >= 3.11 and Linux RHEL 8.8 offline workstations (plus PySide6 desktop `rpk-calc`).
+> Modular IC design, modeling, and verification toolkit (`0.7.1`) targeting Python >= 3.11 and Linux RHEL 8.8 offline workstations (plus PySide6 desktop `rpk-calc`).
 
 ## Agent Skill
 
